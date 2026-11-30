@@ -1,0 +1,58 @@
+name: Deploy Web Wallet Server
+
+# Only the small Node server in server/ (headers, caching, file hosting). The
+# wallet itself is built and deployed by deploy.yml.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'server/**'
+      - '.github/workflows/deploy-server.yml'
+  workflow_dispatch: {}
+
+# Two deploys at once would restart the server twice over each other.
+concurrency:
+  group: deploy-server
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - name: Install dependencies
+        working-directory: server
+        run: npm ci
+
+      - name: Test
+        working-directory: server
+        run: npm test
+
+      # The deploy key on the VPS can only do two things (see
+      # ~/bin/deploy-web-wallet-server): rsync into /home/janos/web-wallet-server,
+      # and one fixed reload (npm install, pm2 restart web-wallet). It gives no
+      # shell. The server's host key is pinned here, so nothing is trusted on
+      # first use. .env and node_modules on the server are never touched.
+      - name: Deploy
+        env:
+          VPS_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          VPS_IP: ${{ secrets.VPS_IP }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          echo "[$VPS_IP]:$VPS_PORT ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII/OT4+sIqEJ+rEWj/uNA781YNu7KbUowke84AuagHto" > ~/.ssh/known_hosts
+          SSH="ssh -i $HOME/.ssh/deploy_key -p $VPS_PORT -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          rsync -az --delete --exclude=node_modules --exclude=.env --exclude=test -e "$SSH" server/ "$VPS_USER@$VPS_IP:/"
+          $SSH "$VPS_USER@$VPS_IP" reload-web-wallet-server

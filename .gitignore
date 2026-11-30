@@ -56,3 +56,7 @@ dart_defines.json
 
 #debug directory
 debug/
+
+# Web wallet server (Node)
+server/node_modules/
+server/.env
