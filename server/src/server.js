@@ -16,7 +16,8 @@ function createApp(root = WEB_WALLET_PATH) {
   app.set('trust proxy', true);
 
   // Security Middleware - Helmet (configured for Flutter web app)
-  // Note: Flutter WASM requires 'unsafe-eval', this is unavoidable
+  // Flutter's CanvasKit needs only 'wasm-unsafe-eval' (WebAssembly), not
+  // 'unsafe-eval' or 'unsafe-inline': the same script policy as the <meta> CSP in web/index.html.
   app.use(
     helmet({
       contentSecurityPolicy: {
@@ -24,11 +25,10 @@ function createApp(root = WEB_WALLET_PATH) {
           defaultSrc: ["'self'"],
           scriptSrc: [
             "'self'",
-            "'unsafe-inline'",
-            "'unsafe-eval'",
+            "'wasm-unsafe-eval'",
             "https://www.gstatic.com",
           ],
-          scriptSrcAttr: ["'unsafe-inline'"],
+          scriptSrcAttr: ["'none'"],
           styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
           imgSrc: ["'self'", "data:", "https:"],
           // Any https host is allowed because users can choose their own RPC
