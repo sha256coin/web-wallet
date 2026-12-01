@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 // S256 "Digital Platinum" colours, taken from sha256coin.eu (theme.css) and
 // the same as the Android wallet. Contrast on the card colour: text 15:1,
