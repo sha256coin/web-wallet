@@ -147,7 +147,7 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                         ),
                         const SizedBox(height: 4),
                         const Text(
-                          'S256 WEB WALLET v${Config.appVersion} · POWERED BY SHA256 COIN CORE',
+                          'S256 WEB WALLET ${Config.appVersion} · POWERED BY SHA256 COIN CORE',
                           style: TextStyle(
                             color: S256Colors.textLight,
                             fontSize: 11,

@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file.
 
 The format is inspired by Keep a Changelog and this project follows semantic versioning for release tags.
 
+## [3.1.1] - 2026-12-01
+
+### Changed
+
+- The status line along the top (network, block, hashrate, peers, price, server) can be scrolled sideways with the mouse, by dragging or with the wheel, when the window is too narrow to show all of it. Touch scrolling works as before.
+- The version is shown without a leading "v" (for example "Web wallet 3.1.1").
+
+### Under the hood
+
+- Built with Flutter 3.50.1 and current dependencies. The QR code is now drawn by the app (`QrCodeView`, on the `qr` package) instead of `qr_flutter`, which is no longer maintained; scanned codes read back exactly. `pointycastle` is 4.0.0. New tests check the wallet's cryptography against public test vectors and against values recorded with the previous version: seed to key to address, a signed transaction and the remembered-session cipher come out byte for byte the same.
+- The server's script policy now matches the page's own: no inline scripts and no `eval`.
+
 ## [3.1.0] - 2026-11-02
 
 ### Changed

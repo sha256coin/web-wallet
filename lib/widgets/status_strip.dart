@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
@@ -39,6 +41,7 @@ class _StatusStripState extends State<StatusStrip> {
   Map<String, dynamic>? _info;
   bool _online = true;
   Timer? _timer;
+  final _scroll = ScrollController();
 
   @override
   void initState() {
@@ -50,7 +53,20 @@ class _StatusStripState extends State<StatusStrip> {
   @override
   void dispose() {
     _timer?.cancel();
+    _scroll.dispose();
     super.dispose();
+  }
+
+  /// The mouse wheel scrolls the line sideways when it is wider than the
+  /// window; when everything fits, the wheel keeps scrolling the page.
+  void _onWheel(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent || !_scroll.hasClients) return;
+    final max = _scroll.position.maxScrollExtent;
+    if (max <= 0) return;
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      final delta = event.scrollDelta.dx != 0 ? event.scrollDelta.dx : event.scrollDelta.dy;
+      _scroll.jumpTo(math.min(math.max(_scroll.offset + delta, 0), max));
+    });
   }
 
   Future<void> _load() async {
@@ -113,22 +129,39 @@ class _StatusStripState extends State<StatusStrip> {
         color: S256Colors.darkBg,
         border: Border(bottom: BorderSide(color: S256Colors.line)),
       ),
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        child: Row(
-          children: [
-            for (var i = 0; i < items.length; i++) ...[
-              if (i > 0)
-                Container(
-                  width: 1,
-                  height: 14,
-                  margin: const EdgeInsets.symmetric(horizontal: 14),
-                  color: S256Colors.lineStrong,
-                ),
-              items[i],
-            ],
-          ],
+      // Flutter on the web scrolls with touch only by default: allow the mouse
+      // to drag the line too, and the wheel to move it (see _onWheel).
+      child: ScrollConfiguration(
+        behavior: ScrollConfiguration.of(context).copyWith(
+          scrollbars: false,
+          dragDevices: {
+            PointerDeviceKind.touch,
+            PointerDeviceKind.mouse,
+            PointerDeviceKind.stylus,
+            PointerDeviceKind.trackpad,
+          },
+        ),
+        child: Listener(
+          onPointerSignal: _onWheel,
+          child: SingleChildScrollView(
+            controller: _scroll,
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Row(
+              children: [
+                for (var i = 0; i < items.length; i++) ...[
+                  if (i > 0)
+                    Container(
+                      width: 1,
+                      height: 14,
+                      margin: const EdgeInsets.symmetric(horizontal: 14),
+                      color: S256Colors.lineStrong,
+                    ),
+                  items[i],
+                ],
+              ],
+            ),
+          ),
         ),
       ),
     );

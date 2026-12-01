@@ -261,7 +261,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                           'S256',
                           style: TextStyle(fontFamily: S256Theme.display, fontSize: 24, fontWeight: FontWeight.w700, letterSpacing: 1),
                         ),
-                        HudLabel('Web wallet v${Config.appVersion}', slashes: false, color: S256Colors.textLight),
+                        HudLabel('Web wallet ${Config.appVersion}', slashes: false, color: S256Colors.textLight),
                       ],
                     ),
                   ],
@@ -3953,7 +3953,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
         const Padding(
           padding: EdgeInsets.symmetric(horizontal: 16),
           child: Text(
-            'S256 WEB WALLET v${Config.appVersion} · POWERED BY SHA256 COIN CORE',
+            'S256 WEB WALLET ${Config.appVersion} · POWERED BY SHA256 COIN CORE',
             style: TextStyle(color: S256Colors.textLight, fontSize: 11, fontFamily: S256Theme.mono, letterSpacing: 1.2),
             textAlign: TextAlign.center,
           ),

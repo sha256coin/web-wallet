@@ -177,7 +177,7 @@ import '../widgets/rpc_endpoint_dialog.dart';
                   ],
                   const SizedBox(height: 40),
                   const Text(
-                    'S256 WEB WALLET v${Config.appVersion} · POWERED BY SHA256 COIN CORE',
+                    'S256 WEB WALLET ${Config.appVersion} · POWERED BY SHA256 COIN CORE',
                     style: TextStyle(color: S256Colors.textLight, fontSize: 11, fontFamily: S256Theme.mono, letterSpacing: 1.2),
                     textAlign: TextAlign.center,
                   ),

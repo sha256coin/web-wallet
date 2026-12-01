@@ -1,6 +1,6 @@
 # S256 Coin Web-Wallet
 
-![Version](https://img.shields.io/badge/release-v3.1.0-1f6feb)
+![Version](https://img.shields.io/badge/release-v3.1.1-1f6feb)
 
 A modern, secure, non-custodial web wallet for the SHA256 Coin network. Private keys remain client-side and transactions are signed locally in the browser.
 
@@ -20,11 +20,17 @@ A modern, secure, non-custodial web wallet for the SHA256 Coin network. Private 
 
 ## Current Version
 
-- **Release:** `v3.1.0`
-- **Package Version:** `3.1.0` (see `pubspec.yaml`)
+- **Release:** `v3.1.1`
+- **Package Version:** `3.1.1` (see `pubspec.yaml`)
 - **Release Notes:** `CHANGELOG.MD`
 
-## Release Highlights (v3.1.0)
+## Release Highlights (v3.1.1)
+
+- **Status line:** on a narrow window the line along the top (network, block, hashrate, peers, price, server) can be scrolled sideways with the mouse, by dragging or with the wheel.
+- **Version label:** shown without a leading "v".
+- **Under the hood:** Flutter 3.50.1, current dependencies, an app-drawn QR code, and tests that check the wallet's cryptography against public test vectors.
+
+Earlier highlights (v3.1.0):
 
 - **Remembered wallet:** the 7 days now count from the last time you opened the wallet, not from when you switched it on.
 
