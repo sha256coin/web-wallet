@@ -4,7 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../config.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
-import 'package:qr_flutter/qr_flutter.dart';
+import '../widgets/qr_code_view.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../providers/wallet_provider.dart';
 import '../theme/s256_theme.dart';
@@ -3733,7 +3733,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                   color: Colors.white,
                   borderRadius: S256Theme.borderRadius,
                 ),
-                child: QrImageView(
+                child: QrCodeView(
                   data: isRequest ? request.toUri() : wallet.address,
                   size: 260,
                 ),
