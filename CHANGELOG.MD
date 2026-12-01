@@ -8,7 +8,7 @@ The format is inspired by Keep a Changelog and this project follows semantic ver
 
 ### Changed
 
-- The status line along the top (network, block, hashrate, peers, price, server) can be scrolled sideways with the mouse, by dragging or with the wheel, when the window is too narrow to show all of it. Touch scrolling works as before.
+- The status line along the top (network, block, hashrate, peers, price, server) now moves to the left by itself, in a loop, when the window is too narrow to show all of it, so nothing stays hidden. It stops while the pointer is over it and starts again a few seconds after you let go; you can also drag it or use the mouse wheel to move it by hand. It stays still when everything fits and when the system asks for reduced motion.
 - The version is shown without a leading "v" (for example "Web wallet 3.1.1").
 
 ### Under the hood

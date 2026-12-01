@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
@@ -28,7 +29,19 @@ String formatHashrate(dynamic hashrate) {
 /// Live network line along the top of the wallet: connection, block height,
 /// hashrate, peers, price and the server in use. Reads the node every two
 /// minutes; a failed read marks the connection amber and keeps the last values.
+///
+/// When the line is wider than the window it moves to the left by itself, in a
+/// seamless loop, so nothing stays hidden. It stops while the pointer is over it
+/// or being dragged and starts again a few seconds after the last interaction;
+/// drag and mouse wheel move it by hand. It stays still when everything fits
+/// and when the system asks for reduced motion.
 class StatusStrip extends StatefulWidget {
+  /// How fast the line moves by itself.
+  static const double pixelsPerSecond = 32;
+
+  /// How long it waits after a drag or wheel before moving on by itself.
+  static const Duration resumeAfter = Duration(seconds: 3);
+
   final PriceData? price;
 
   const StatusStrip({super.key, this.price});
@@ -37,22 +50,68 @@ class StatusStrip extends StatefulWidget {
   State<StatusStrip> createState() => _StatusStripState();
 }
 
-class _StatusStripState extends State<StatusStrip> {
+class _StatusStripState extends State<StatusStrip> with SingleTickerProviderStateMixin {
   Map<String, dynamic>? _info;
   bool _online = true;
   Timer? _timer;
   final _scroll = ScrollController();
+
+  // Auto-scroll. The items are drawn twice (a seamless loop) only while they
+  // are wider than the window.
+  static const double _padding = 16;
+  static const double _separator = 29; // 1 px line + 14 px each side
+  late final Ticker _ticker = createTicker(_onTick);
+  final _copyKey = GlobalKey();
+  bool _loop = false;
+  double _viewport = 0;
+  bool _reduceMotion = false;
+  bool _hover = false;
+  bool _pointerDown = false;
+  Duration _now = Duration.zero;
+  Duration _last = Duration.zero;
+  Duration _pausedUntil = Duration.zero;
 
   @override
   void initState() {
     super.initState();
     _load();
     _timer = Timer.periodic(const Duration(minutes: 2), (_) => _load());
+    _ticker.start();
+  }
+
+  bool get _paused => _hover || _pointerDown || _now < _pausedUntil;
+
+  void _pauseBriefly() => _pausedUntil = _now + StatusStrip.resumeAfter;
+
+  void _onTick(Duration elapsed) {
+    final dt = elapsed - _last;
+    _last = elapsed;
+    _now = elapsed;
+    if (!_loop || _reduceMotion || _paused || !_scroll.hasClients) return;
+    final copy = _copyKey.currentContext?.size?.width;
+    if (copy == null) return;
+    final period = copy + _separator;
+    var offset = _scroll.offset + dt.inMicroseconds / 1e6 * StatusStrip.pixelsPerSecond;
+    if (offset >= period) offset -= period; // the second copy now sits where the first began
+    _scroll.jumpTo(math.min(offset, _scroll.position.maxScrollExtent));
+  }
+
+  /// After every layout: is one copy of the items wider than the window?
+  void _checkOverflow() {
+    if (!mounted) return;
+    final copy = _copyKey.currentContext?.size?.width;
+    if (copy == null) return;
+    final loop = copy + 2 * _padding > _viewport + 0.5;
+    if (loop != _loop) {
+      setState(() => _loop = loop);
+      if (!loop && _scroll.hasClients) _scroll.jumpTo(0);
+    }
   }
 
   @override
   void dispose() {
     _timer?.cancel();
+    _ticker.dispose();
     _scroll.dispose();
     super.dispose();
   }
@@ -65,6 +124,7 @@ class _StatusStripState extends State<StatusStrip> {
     if (max <= 0) return;
     GestureBinding.instance.pointerSignalResolver.register(event, (_) {
       final delta = event.scrollDelta.dx != 0 ? event.scrollDelta.dx : event.scrollDelta.dy;
+      _pauseBriefly();
       _scroll.jumpTo(math.min(math.max(_scroll.offset + delta, 0), max));
     });
   }
@@ -89,6 +149,7 @@ class _StatusStripState extends State<StatusStrip> {
     final blocks = _info?['blocks'];
     final peers = _info?['connections'];
     final price = widget.price;
+    _reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
 
     final items = <Widget>[
       Row(
@@ -141,31 +202,66 @@ class _StatusStripState extends State<StatusStrip> {
             PointerDeviceKind.trackpad,
           },
         ),
-        child: Listener(
-          onPointerSignal: _onWheel,
-          child: SingleChildScrollView(
-            controller: _scroll,
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Row(
-              children: [
-                for (var i = 0; i < items.length; i++) ...[
-                  if (i > 0)
-                    Container(
-                      width: 1,
-                      height: 14,
-                      margin: const EdgeInsets.symmetric(horizontal: 14),
-                      color: S256Colors.lineStrong,
-                    ),
-                  items[i],
-                ],
-              ],
+        child: MouseRegion(
+          onEnter: (_) => _hover = true,
+          onExit: (_) {
+            _hover = false;
+            _pauseBriefly();
+          },
+          child: Listener(
+            onPointerSignal: _onWheel,
+            onPointerDown: (_) => _pointerDown = true,
+            onPointerUp: (_) {
+              _pointerDown = false;
+              _pauseBriefly();
+            },
+            onPointerCancel: (_) {
+              _pointerDown = false;
+              _pauseBriefly();
+            },
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                _viewport = constraints.maxWidth;
+                WidgetsBinding.instance.addPostFrameCallback((_) => _checkOverflow());
+                return SingleChildScrollView(
+                  controller: _scroll,
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: _padding),
+                  child: Row(
+                    children: [
+                      KeyedSubtree(key: _copyKey, child: _row(items)),
+                      if (_loop) ...[
+                        _divider(),
+                        // The repeat is only for the loop: screen readers skip it.
+                        ExcludeSemantics(child: _row(items)),
+                      ],
+                    ],
+                  ),
+                );
+              },
             ),
           ),
         ),
       ),
     );
   }
+
+  Widget _divider() => Container(
+        width: 1,
+        height: 14,
+        margin: const EdgeInsets.symmetric(horizontal: 14),
+        color: S256Colors.lineStrong,
+      );
+
+  Widget _row(List<Widget> items) => Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (var i = 0; i < items.length; i++) ...[
+            if (i > 0) _divider(),
+            items[i],
+          ],
+        ],
+      );
 
   Widget _item(String label, String value, {Color color = S256Colors.text}) {
     return Row(

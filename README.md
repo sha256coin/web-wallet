@@ -26,7 +26,7 @@ A modern, secure, non-custodial web wallet for the SHA256 Coin network. Private 
 
 ## Release Highlights (v3.1.1)
 
-- **Status line:** on a narrow window the line along the top (network, block, hashrate, peers, price, server) can be scrolled sideways with the mouse, by dragging or with the wheel.
+- **Status line:** on a narrow window the line along the top (network, block, hashrate, peers, price, server) moves to the left by itself, in a loop. It pauses under the mouse, and can be dragged or scrolled with the wheel. It stays still when everything fits.
 - **Version label:** shown without a leading "v".
 - **Under the hood:** Flutter 3.50.1, current dependencies, an app-drawn QR code, and tests that check the wallet's cryptography against public test vectors.
 
