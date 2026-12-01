@@ -79,3 +79,11 @@ flutter_launcher_icons:
     generate: true
     image_path: "assets/logo.png"
     background_color: "#0A0A0A"
+
+dependency_overrides:
+  # bip32 and bip39 (unmaintained since 2021) declare pointycastle ^3 but work
+  # unchanged with 4. test/crypto_golden_test.dart proves it: BIP39/BIP32
+  # derivation, addresses, a signed transaction and the session cipher give
+  # byte-identical results to 3.9.1, on the VM and in Chrome. Keep that test
+  # green when touching this.
+  pointycastle: ^4.0.0
