@@ -1,5 +1,5 @@
 // .env sits in the project root, next to package.json
-require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') });
+require('dotenv').config({ path: require('path').join(__dirname, '..', '.env'), quiet: true });
 const express = require('express');
 const path = require('path');
 const helmet = require('helmet');
@@ -79,7 +79,7 @@ function createApp(root = WEB_WALLET_PATH) {
   // Rate Limiting - General (for web wallet access)
   const walletLimiter = rateLimit({
     windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 200, // Limit each IP to 200 requests per 15 minutes
+    limit: 200, // Limit each IP to 200 requests per 15 minutes
     message: 'Too many requests from this IP, please try again later.',
     standardHeaders: true,
     legacyHeaders: false,
@@ -133,8 +133,9 @@ function createApp(root = WEB_WALLET_PATH) {
     }
   }));
 
-  // SPA fallback - always serve index.html for HTML5 routing
-  app.get('*', (req, res) => {
+  // SPA fallback - always serve index.html for HTML5 routing ("/{*splat}" is
+  // Express 5's spelling of "every path", "/" included)
+  app.get('/{*splat}', (req, res) => {
     res.sendFile(path.join(root, 'index.html'));
   });
 
