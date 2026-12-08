@@ -12,8 +12,11 @@ const WEB_WALLET_PATH = process.env.WEB_WALLET_PATH || '/home/janos/web-wallet';
 function createApp(root = WEB_WALLET_PATH) {
   const app = express();
 
-  // Trust proxy - fixes rate limiter when behind nginx
-  app.set('trust proxy', true);
+  // nginx, on this same machine, is the only proxy in front: trust that one
+  // hop over loopback, so req.ip is the address nginx appends to
+  // X-Forwarded-For. Trusting every hop (true) would take the first entry,
+  // which the visitor writes, and let anyone dodge the rate limit.
+  app.set('trust proxy', 'loopback');
 
   // Security Middleware - Helmet (configured for Flutter web app)
   // Flutter's CanvasKit needs only 'wasm-unsafe-eval' (WebAssembly), not
@@ -80,7 +83,6 @@ function createApp(root = WEB_WALLET_PATH) {
     message: 'Too many requests from this IP, please try again later.',
     standardHeaders: true,
     legacyHeaders: false,
-    validate: { trustProxy: false },
   });
 
   // Apply rate limiting to all routes

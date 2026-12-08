@@ -61,3 +61,12 @@ test('sensitive files are not served', async () => {
     assert.equal((await get(p)).status, 403, p);
   }
 });
+
+test('the rate limit follows the address nginx adds, not one the visitor writes', async () => {
+  // nginx appends the real address to whatever X-Forwarded-For the visitor
+  // sent, so only the last entry can be trusted.
+  const visit = (i) => fetch(`${base}/`, { headers: { 'x-forwarded-for': `10.9.${i >> 8}.${i & 255}, 203.0.113.5` } });
+  for (let i = 0; i < 200; i++) assert.equal((await visit(i)).status, 200, `request ${i + 1}`);
+  assert.equal((await visit(200)).status, 429);
+  assert.equal((await fetch(`${base}/`, { headers: { 'x-forwarded-for': '203.0.113.6' } })).status, 200);
+});
