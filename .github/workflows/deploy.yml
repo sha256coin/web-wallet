@@ -27,12 +27,14 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: 3.50.1
+          flutter-version: 3.50.2
           channel: stable
           cache: true
 
+      # Exactly the versions in pubspec.lock, the ones the tests ran with;
+      # fails instead of picking others if the lockfile is out of date.
       - name: Install dependencies
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
       - name: Test
         run: flutter test
