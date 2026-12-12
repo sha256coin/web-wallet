@@ -24,7 +24,11 @@ A modern, secure, non-custodial web wallet for the SHA256 Coin network. Private 
 - **Package Version:** `3.1.1` (see `pubspec.yaml`)
 - **Release Notes:** `CHANGELOG.MD`
 
-## Release Highlights (v3.1.1)
+## Release Highlights (v3.2.0)
+
+- **Remembered wallet with a password:** "Remember Wallet On This Device" now locks the wallet with a password you choose (PBKDF2-SHA256 with 600,000 rounds and AES-GCM, in the browser's Web Crypto). After a reload you type the password instead of the seed phrase. Five wrong passwords, logging out, or 7 days without opening it delete the remembered copy. A wallet remembered by an earlier version asks once for a password or to turn "Remember" off.
+
+Earlier highlights (v3.1.1):
 
 - **Status line:** on a narrow window the line along the top (network, block, hashrate, peers, price, server) moves to the left by itself, in a loop. It pauses under the mouse, and can be dragged or scrolled with the wheel. It stays still when everything fits.
 - **Version label:** shown without a leading "v".
@@ -65,7 +69,7 @@ Earlier highlights (v2.7):
 - **Advanced send parity:** richer send flow with robust fee handling, manual fee fallback, and clear transaction result metadata.
 - **Migration send parity:** stronger migration guardrails and batch migration handling.
 - **Signer hardening:** improved signature normalization and safer scriptCode derivation in signing internals.
-- **Session persistence controls:** optional encrypted remembered-session support with settings-level user control.
+- **Session persistence controls:** optional encrypted remembered-session support with settings-level user control (password-locked since v3.2.0).
 
 For full version history and details, see `CHANGELOG.MD`.
 
@@ -131,6 +135,7 @@ flutter build web --release --base-href "/web-wallet/"
 The wallet is a client-side app that runs in your browser.
 
 - **Keys stay on your device.** Seed phrases and private keys are created and used in the browser, and transactions are signed there.
+- **Nothing is stored unless you ask.** With "Remember Wallet On This Device" on, the seed phrase or private key is kept in the browser's local storage, encrypted with AES-256-GCM under a key made from your password (PBKDF2-SHA256, 600,000 rounds, random salt). The password and that key are never stored or sent; logging out, five wrong passwords or 7 days without opening it delete the copy. Someone who copies the browser's data can still try to guess the password offline, so use a long one, and don't turn it on on a shared computer.
 - **It reads the chain through an RPC server.** The wallet asks an RPC proxy for chain data (balances, unspent coins, fees, network information) and sends it signed transactions to broadcast.
 - **The server never receives your keys or seed phrase.** It does see the addresses the wallet looks up, the signed transactions, and your IP address.
 - **The server is not trusted.** A dishonest server can show wrong balances or refuse to relay a transaction, but it cannot sign for you. The wallet also refuses fees above fixed limits, whatever the server reports (see [Fee limits](#fee-limits)).

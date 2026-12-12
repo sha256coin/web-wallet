@@ -4,6 +4,8 @@ import '../models/wallet_model.dart';
 import '../models/transaction_model.dart';
 import '../services/wallet_service.dart';
 import '../services/storage_service.dart';
+import '../services/session_vault.dart';
+import '../services/web_crypto_cipher.dart';
 import '../services/rpc_endpoint.dart';
 import '../services/rpc_endpoint_verifier.dart';
 import '../services/reachability_probe.dart';
@@ -12,7 +14,7 @@ import '../config.dart';
 class WalletProvider with ChangeNotifier {
   final WalletService _walletService = WalletService();
   final StorageService _storage = StorageService();
-  static const Duration _rememberSessionTtl = Duration(days: 7);
+  late final SessionVault _vault = SessionVault(_storage, WebCryptoCipher());
   static const int _maxMigrationSweepInputs = 120;
   static const int _maxMigrationSweepVbytes = 90000;
   static const int _maxCoinControlUtxos = 1500;
@@ -25,7 +27,11 @@ class WalletProvider with ChangeNotifier {
   List<TransactionModel> _transactions = [];
   bool _isLoadingTxs = false;
   int _txCount = 0;
-  bool _rememberSessionEnabled = false;
+  // A remembered wallet waits behind its password (start screen).
+  bool _hasLockedWallet = false;
+  // A wallet remembered by 3.1.x was opened with the old built-in key and
+  // waits for the user to choose a password or turn "Remember" off.
+  bool _legacyMigrationPending = false;
   
   // RPC Config. The endpoint changes only through setCustomEndpoint and
   // resetRpcEndpoint (settings UI). Credentials are never used.
@@ -49,9 +55,9 @@ class WalletProvider with ChangeNotifier {
   bool get isLoading => _isLoading;
   String get message => _message;
   bool get isLoaded => _wallet != null;
-  bool get rememberSessionEnabled => _rememberSessionEnabled;
-  bool get hasSessionEncryptionSecret =>
-      RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(Config.sessionEncryptionSecretHex);
+  bool get rememberSessionEnabled => _wallet != null && _vault.isOpen;
+  bool get hasLockedWallet => _hasLockedWallet;
+  bool get legacyMigrationPending => _legacyMigrationPending;
   List<TransactionModel> get transactions => _transactions;
   List<TransactionModel> get visibleTransactions => _transactions;
   bool get hasMoreTransactions => _transactions.length < _txCount;
@@ -251,63 +257,69 @@ class WalletProvider with ChangeNotifier {
   }
 
   Future<void> _initializeSessionPersistence() async {
-    _rememberSessionEnabled = _storage.loadPersistentSessionEnabled();
-    if (_rememberSessionEnabled) {
-      await _restorePersistentSessionIfPossible();
+    switch (_vault.state) {
+      case VaultState.locked:
+        _hasLockedWallet = true;
+      case VaultState.legacy:
+        final old = _vault.readLegacy(Config.sessionEncryptionSecretHex);
+        // Set before the wallet opens, so the dashboard sees it on its first frame.
+        _legacyMigrationPending = old != null;
+        if (old == null || !await _restoreWalletFromPersistentSession(old.type, old.value)) {
+          _legacyMigrationPending = false;
+          _vault.forget();
+        }
+      case VaultState.none:
+        break;
     }
     notifyListeners();
   }
 
-  Future<void> _restorePersistentSessionIfPossible() async {
-    if (!hasSessionEncryptionSecret) {
-      _rememberSessionEnabled = false;
-      _storage.savePersistentSessionEnabled(false);
-      _storage.clearPersistentSession();
-      return;
-    }
-
-    final stored =
-        _storage.loadPersistentSession(Config.sessionEncryptionSecretHex);
-    if (stored == null) return;
-
-    final type = stored['type'] as String?;
-    final value = stored['value'] as String?;
-    final savedAtRaw = stored['savedAt'] as String?;
-    if (type == null || value == null || value.isEmpty) {
-      _storage.clearPersistentSession();
-      return;
-    }
-
-    if (savedAtRaw == null) {
-      _storage.clearPersistentSession();
-      return;
-    }
-
-    final savedAt = DateTime.tryParse(savedAtRaw);
-    if (savedAt == null || DateTime.now().difference(savedAt) > _rememberSessionTtl) {
-      _storage.clearPersistentSession();
-      return;
-    }
-
-    final restored = await _restoreWalletFromPersistentSession(type, value);
-
-    if (restored) {
-      // Sliding expiry: every successful restore gives another full TTL.
-      _persistCurrentSession();
-      _message = '✅ Wallet restored.';
+  /// Opens the remembered wallet with its password.
+  Future<UnlockResult> unlockRememberedWallet(String password) async {
+    final result = await _vault.unlock(password);
+    if (result is Unlocked) {
+      _hasLockedWallet = false;
+      if (!await _restoreWalletFromPersistentSession(result.type, result.value)) {
+        _vault.forget();
+        notifyListeners();
+        return const Forgotten();
+      }
+      _message = '✅ Wallet unlocked.';
       notifyListeners();
-
       Future.delayed(const Duration(seconds: 5), () {
-        if (_message == '✅ Wallet restored.') {
+        if (_message == '✅ Wallet unlocked.') {
           _message = '';
           notifyListeners();
         }
       });
+      return result;
     }
+    if (result is Forgotten) _hasLockedWallet = false;
+    notifyListeners();
+    return result;
+  }
 
-    if (!restored) {
-      _storage.clearPersistentSession();
-    }
+  /// Deletes the remembered wallet from this browser (start screen).
+  void forgetRememberedWallet() {
+    _vault.forget();
+    _hasLockedWallet = false;
+    notifyListeners();
+  }
+
+  /// Turns "Remember" on for the open wallet, locked with [password].
+  Future<void> enableRemember(String password) async {
+    final payload = _sessionPayload();
+    if (payload == null) return;
+    await _vault.lock(payload.type, payload.value, password);
+    _legacyMigrationPending = false;
+    notifyListeners();
+  }
+
+  /// Turns "Remember" off: the stored copy is deleted.
+  void disableRemember() {
+    _vault.forget();
+    _legacyMigrationPending = false;
+    notifyListeners();
   }
 
   Future<bool> _restoreWalletFromPersistentSession(String type, String value) async {
@@ -351,49 +363,29 @@ class WalletProvider with ChangeNotifier {
     }
   }
 
-  Future<void> setRememberSessionEnabled(bool enabled) async {
-    if (enabled && !hasSessionEncryptionSecret) {
-      _rememberSessionEnabled = false;
-      _storage.savePersistentSessionEnabled(false);
-      _message =
-          '❌ Remembered session requires SESSION_ENCRYPTION_SECRET_HEX (64 hex chars).';
-      notifyListeners();
-      return;
-    }
-
-    _rememberSessionEnabled = enabled;
-    _storage.savePersistentSessionEnabled(enabled);
-
-    if (!enabled) {
-      _storage.clearPersistentSession();
-      notifyListeners();
-      return;
-    }
-
-    _persistCurrentSession();
-    notifyListeners();
+  Unlocked? _sessionPayload() {
+    final w = _wallet;
+    if (w == null) return null;
+    final seed = w.type == WalletType.seed && (w.mnemonic?.isNotEmpty ?? false);
+    return Unlocked(seed ? 'seed' : 'wif', seed ? w.mnemonic! : w.privateKey);
   }
 
+  /// The open wallet changed (a migration to a new seed): the remembered copy
+  /// follows it, with the key already in memory.
   void _persistCurrentSession() {
-    if (!_rememberSessionEnabled ||
-        _wallet == null ||
-        !hasSessionEncryptionSecret) {
-      return;
+    final payload = _sessionPayload();
+    if (payload == null || !_vault.isOpen) return;
+    _vault.update(payload.type, payload.value);
+  }
+
+  /// A wallet typed in or created by hand replaces any remembered one: the
+  /// user turns "Remember" on for it in Settings.
+  void _startFreshSession() {
+    if (_hasLockedWallet || _legacyMigrationPending || _vault.isOpen) {
+      _vault.forget();
+      _hasLockedWallet = false;
+      _legacyMigrationPending = false;
     }
-
-    final payload = {
-      'type': _wallet!.type == WalletType.seed &&
-              (_wallet!.mnemonic?.isNotEmpty ?? false)
-          ? 'seed'
-          : 'wif',
-      'value': _wallet!.type == WalletType.seed &&
-              (_wallet!.mnemonic?.isNotEmpty ?? false)
-          ? _wallet!.mnemonic
-          : _wallet!.privateKey,
-      'savedAt': DateTime.now().toIso8601String(),
-    };
-
-    _storage.savePersistentSession(payload, Config.sessionEncryptionSecretHex);
   }
 
   // The stored endpoint is checked against the same rules as typed input, so a
@@ -1028,16 +1020,20 @@ class WalletProvider with ChangeNotifier {
       return await _walletService.getNetworkInfo(_rpcUrl, _rpcUser, _rpcPassword);
     }
 
-    void logout() {
+    /// Closes the wallet and deletes the remembered copy from this browser.
+    /// [forgetRemembered] false only resets the screen state (the setup
+    /// screen's back arrow), leaving a remembered wallet behind its password.
+    void logout({bool forgetRemembered = true}) {
       _wallet = null;
       _isLoading = false;
       _message = '';
       _localPendingTxs.clear();
       _transactions = [];
       _isLoadingTxs = false;
-      _storage.clearSession();
-      if (!_rememberSessionEnabled) {
-        _storage.clearPersistentSession();
+      if (forgetRemembered) {
+        _vault.forget();
+        _hasLockedWallet = false;
+        _legacyMigrationPending = false;
       }
       notifyListeners();
     }
@@ -1093,7 +1089,7 @@ class WalletProvider with ChangeNotifier {
         _isLoading = false;
         _message = showLoadedMessage ? '✅ Wallet loaded successfully!' : '';
         if (persistSession) {
-          _persistCurrentSession();
+          _startFreshSession();
         }
         notifyListeners();
 
@@ -1163,7 +1159,7 @@ class WalletProvider with ChangeNotifier {
         _isLoading = false;
         _message = showLoadedMessage ? '✅ Wallet loaded successfully!' : '';
         if (persistSession) {
-          _persistCurrentSession();
+          _startFreshSession();
         }
         notifyListeners();
 
@@ -1485,7 +1481,7 @@ class WalletProvider with ChangeNotifier {
           ? '✅ Migration successful! Funds swept.'
           : '✅ Migration successful! (Empty wallet)';
       notifyListeners();
-        _persistCurrentSession();
+      _persistCurrentSession();
 
       Future.delayed(const Duration(seconds: 5), () {
         if (_message.contains('✅')) _message = '';

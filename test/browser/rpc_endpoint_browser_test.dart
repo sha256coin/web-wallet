@@ -238,12 +238,22 @@ void main() {
 
     test('wallet and session data are untouched by changing the endpoint',
         () async {
-      // Not 's256_persistent_session_enabled': with it set, the provider's own
-      // startup code clears the session when the build has no session secret.
+      // A remembered wallet as the vault stores it (locked, not expired): the
+      // provider's startup keeps it, and the endpoint change must too.
+      final lockedCopy = jsonEncode({
+        'v': 2,
+        'kdf': 'PBKDF2-SHA256',
+        'i': 600000,
+        's': base64Encode(List.filled(16, 1)),
+        'n': base64Encode(List.filled(12, 2)),
+        'c': base64Encode(List.filled(40, 3)),
+        't': DateTime.now().millisecondsSinceEpoch,
+        'f': 0,
+      });
       final untouched = {
-        's256_wallet': 'encrypted-wallet-blob',
-        's256_persistent_session': '{"v":1,"n":"x","c":"y"}',
+        's256_persistent_session': lockedCopy,
         's256_disclaimer_accepted': '1',
+        's256_addressbook_v1': '[]',
       };
       untouched.forEach((key, value) => storage.setItem(key, value));
 

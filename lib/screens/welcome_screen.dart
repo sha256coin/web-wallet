@@ -2,12 +2,14 @@ import 'package:material_ui/material_ui.dart';
 import '../config.dart';
 import 'package:provider/provider.dart';
 import 'setup_screen.dart';
+import '../providers/wallet_provider.dart';
 import '../services/payment_link_inbox.dart';
 import '../theme/s256_theme.dart';
 import '../widgets/hud.dart';
 import '../widgets/custom_endpoint_badge.dart';
 import '../widgets/footer_widget.dart';
 import '../widgets/rpc_endpoint_dialog.dart';
+import '../widgets/unlock_card.dart';
 
 class WelcomeScreen extends StatefulWidget {
   const WelcomeScreen({super.key});
@@ -66,6 +68,7 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
   @override
   Widget build(BuildContext context) {
     final canProceed = !_agreementGateEnabled || _hasAgreed;
+    final locked = context.watch<WalletProvider>().hasLockedWallet;
 
     return Scaffold(
       body: GridBackground(
@@ -86,6 +89,10 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
+                              if (locked) ...[
+                                const UnlockCard(),
+                                const SizedBox(height: 24),
+                              ],
                               if (context.watch<PaymentLinkInbox>().hasPending) ...[
                                 _buildPaymentRequestWaiting(),
                                 const SizedBox(height: 16),
@@ -94,7 +101,7 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                                 _buildDisclaimerSection(),
                                 const SizedBox(height: 24),
                               ],
-                              const HudLabel('Open a wallet'),
+                              HudLabel(locked ? 'Or open a different wallet' : 'Open a wallet'),
                               const SizedBox(height: 12),
                               _buildOptionCard(
                                 context,

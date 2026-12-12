@@ -4,6 +4,25 @@ All notable changes to this project are documented in this file.
 
 The format is inspired by Keep a Changelog and this project follows semantic versioning for release tags.
 
+## [3.2.0] - 2026-12-12
+
+### Security
+
+- "Remember Wallet On This Device" now locks the wallet with a password you choose. Until now the remembered copy was locked with a key built into the web wallet, which anyone could read from the app's code, so the copy was only as safe as the browser it was in. The key is now made on your device from your password (PBKDF2-SHA256, 600,000 rounds, a random salt per device) by the browser's own Web Crypto, and only kept in memory while the wallet is open; it is never stored or sent anywhere.
+- After a reload, or when you come back, the start screen asks for that password instead of opening the wallet by itself. "Forget it and use a different wallet" deletes the remembered copy.
+- Five wrong passwords in a row delete the remembered copy. It also still expires 7 days after you last opened it.
+- Logging out (the sidebar Logout or "Logout & Clear Session") now always deletes the remembered copy. Before, it stayed in the browser while "Remember" was on, and the next visit opened the wallet again.
+- Opening a different wallet by hand replaces the remembered one; turn "Remember" on again in Settings if you want it.
+
+### Moving over
+
+- A wallet remembered by 3.1.x is opened one last time with the old key. The wallet then asks you to choose a password, or to turn "Remember" off. Either way the old copy is deleted. Have your seed phrase or private key written down before you choose (Settings, Backup Wallet).
+
+### Under the hood
+
+- Unused storage code removed: a never-called "save wallet" with XOR scrambling, and an unused copy of the key in the tab's session storage.
+- New tests: the vault's rules on the VM, and in Chrome the Web Crypto cipher checked against a plain-Dart reference, plus remember, reload, unlock, wrong passwords, log out and moving a 3.1.x copy over.
+
 ## [3.1.1] - 2026-12-01
 
 ### Changed

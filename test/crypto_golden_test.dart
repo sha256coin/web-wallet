@@ -29,7 +29,7 @@ const _mnemonics = [
   'letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic bless',
 ];
 
-// The same calls storage_service.dart makes for the remembered session.
+// The AES-GCM calls behind remembered wallets (session_vault.dart; 3.1.x copies).
 Uint8List _gcm(bool encrypt, Uint8List key, Uint8List nonce, Uint8List input) {
   final cipher = GCMBlockCipher(AESEngine())
     ..init(encrypt, AEADParameters(KeyParameter(key), 128, nonce, Uint8List(0)));

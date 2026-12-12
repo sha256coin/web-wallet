@@ -21,6 +21,7 @@ import '../widgets/custom_endpoint_badge.dart';
 import '../widgets/hud.dart';
 import '../widgets/status_strip.dart';
 import '../widgets/rpc_endpoint_dialog.dart';
+import '../widgets/remember_password_dialog.dart';
 import 'network_info_screen.dart';
 
   class DashboardScreen extends StatefulWidget {
@@ -79,6 +80,12 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
     _paymentLinks = context.read<PaymentLinkInbox>();
     _paymentLinks.addListener(_takePaymentLink);
     WidgetsBinding.instance.addPostFrameCallback((_) => _takePaymentLink());
+    // A wallet remembered by 3.1.x: ask for a password or "Remember" off.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && context.read<WalletProvider>().legacyMigrationPending) {
+        showRememberPasswordDialog(context, moving: true);
+      }
+    });
   }
 
   void _takePaymentLink() {
@@ -3899,24 +3906,24 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
         SwitchListTile(
           value: provider.rememberSessionEnabled,
           onChanged: (value) async {
-            await provider.setRememberSessionEnabled(value);
-            if (!mounted) return;
-            if (value && !provider.hasSessionEncryptionSecret) {
-              _showSessionSecurityInfo(context, missingSecret: true);
+            if (value) {
+              await showRememberPasswordDialog(context);
+            } else {
+              provider.disableRemember();
             }
           },
           title: const Text('Remember Wallet On This Device'),
           subtitle: Text(
             provider.rememberSessionEnabled
-                ? 'Enabled: encrypted wallet session is persisted in browser local storage.'
-                : 'Disabled: you must re-enter keys/seed after logout or tab close.',
+                ? 'On: kept in this browser, locked with your password. Logging out deletes it.'
+                : 'Off: you enter your seed phrase or private key again after a reload or when you come back.',
           ),
           secondary: const Icon(Icons.lock_outline_rounded),
         ),
         ListTile(
           onTap: () => _showSessionSecurityInfo(context),
-          title: const Text('Session Persistence Security Notes'),
-          subtitle: const Text('Read risks before enabling remembered session.'),
+          title: const Text('Remembered Wallet: How It Is Protected'),
+          subtitle: const Text('Read this before turning it on.'),
           trailing: const Icon(Icons.info_outline_rounded),
         ),
         const Divider(),
@@ -4038,35 +4045,32 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
     );
   }
 
-  void _showSessionSecurityInfo(BuildContext context, {bool missingSecret = false}) {
+  void _showSessionSecurityInfo(BuildContext context) {
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Remembered Session Security'),
-        content: SingleChildScrollView(
+        title: const Text('Remembered Wallet Security'),
+        content: const SingleChildScrollView(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (missingSecret)
-                const Text(
-                  'SESSION_ENCRYPTION_SECRET_HEX is missing in your dart defines. Add a 64-char hex key before enabling this feature.',
-                  style: TextStyle(color: S256Colors.primary, fontWeight: FontWeight.bold),
-                ),
-              if (missingSecret) const SizedBox(height: 12),
-              const Text('What this does:'),
-              const SizedBox(height: 6),
-              const Text('• Stores an encrypted wallet session in browser local storage.'),
-              const Text('• Allows automatic wallet restore without re-entering seed/WIF.'),
-              const SizedBox(height: 12),
-              const Text('Security risks:'),
-              const SizedBox(height: 6),
-              const Text('• Any malware or malicious browser extension on this device may still extract data while unlocked.'),
-              const Text('• Dart define secrets in a web app can be extracted from the shipped bundle; this is defense-in-depth, not absolute secrecy.'),
-              const Text('• Shared/public computers should never enable remembered sessions.'),
-              const SizedBox(height: 12),
-              const Text(
-                'Recommendation: keep this OFF for high-value wallets. Use hardware or offline storage for long-term holdings.',
+              Text('What it does:'),
+              SizedBox(height: 6),
+              Text('• Keeps your seed phrase or private key in this browser, locked with a password you choose.'),
+              Text('• After a reload or when you come back, the password opens the wallet.'),
+              Text('• The key that opens it is made from your password on this device. It is not in the web wallet and is never sent anywhere.'),
+              Text('• It is deleted when you log out, after 5 wrong passwords, or 7 days after you last opened it.'),
+              SizedBox(height: 12),
+              Text('What it does not protect against:'),
+              SizedBox(height: 6),
+              Text('• Malware or a malicious browser extension on this device, especially while the wallet is open.'),
+              Text('• A weak password: someone who copies the browser data can try passwords on their own computer. Use a long one you use nowhere else.'),
+              Text('• Shared or public computers: do not turn it on there.'),
+              SizedBox(height: 12),
+              Text(
+                'Keep your seed phrase or private key written down: the password cannot be recovered. '
+                'For larger amounts, leave this off.',
                 style: TextStyle(fontWeight: FontWeight.w600),
               ),
             ],

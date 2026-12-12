@@ -39,7 +39,9 @@ jobs:
       - name: Test
         run: flutter test
 
-      # Same value as the local build, or remembered sessions stop decrypting.
+      # The key 3.1.x locked remembered wallets with. 3.2.0 uses it only to move
+      # such a wallet to a password, once; remove this step and the secret in a
+      # later release.
       - name: Write build defines
         env:
           SESSION_ENCRYPTION_SECRET_HEX: ${{ secrets.SESSION_ENCRYPTION_SECRET_HEX }}

@@ -113,7 +113,9 @@ import '../widgets/rpc_endpoint_dialog.dart';
           leading: IconButton(
             icon: const Icon(Icons.arrow_back_ios_new_rounded),
             onPressed: () {
-              provider.logout();
+              // Back to the start screen: a remembered wallet stays there,
+              // behind its password.
+              provider.logout(forgetRemembered: false);
               Navigator.pop(context);
             },
           ),
