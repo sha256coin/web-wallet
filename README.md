@@ -1,7 +1,7 @@
 # S256 Coin Web-Wallet
 
 <p align="center">
-  <img src="assets/s256_brand.png" alt="S256 Web-Wallet" width="128">
+  <picture><img src="assets/s256_brand.png" alt="S256 Web-Wallet" width="128"></picture>
 </p>
 
 <p align="center">
@@ -13,9 +13,9 @@
   <a href="CHANGELOG.MD"><img src="https://img.shields.io/badge/release-v3.2.0-1f6feb" alt="Release 3.2.0"></a>
   <a href="https://github.com/sha256coin/web-wallet/actions/workflows/deploy.yml"><img src="https://github.com/sha256coin/web-wallet/actions/workflows/deploy.yml/badge.svg" alt="Deploy"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/Flutter-3.50-02569B?logo=flutter&logoColor=white" alt="Flutter 3.50">
-  <img src="https://img.shields.io/badge/platform-web-orange" alt="Platform: web">
-  <img src="https://img.shields.io/badge/keys-never%20leave%20your%20browser-success" alt="Keys never leave your browser">
+  <a href="https://flutter.dev"><img src="https://img.shields.io/badge/Flutter-3.50-02569B?logo=flutter&logoColor=white" alt="Flutter 3.50"></a>
+  <picture><img src="https://img.shields.io/badge/platform-web-orange" alt="Platform: web"></picture>
+  <picture><img src="https://img.shields.io/badge/keys-never%20leave%20your%20browser-success" alt="Keys never leave your browser"></picture>
 </p>
 
 <p align="center">
