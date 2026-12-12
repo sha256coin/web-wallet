@@ -1,77 +1,35 @@
 # S256 Coin Web-Wallet
 
-![Version](https://img.shields.io/badge/release-v3.1.1-1f6feb)
-
-A modern, secure, non-custodial web wallet for the SHA256 Coin network. Private keys remain client-side and transactions are signed locally in the browser.
-
 <p align="center">
   <img src="assets/s256_brand.png" alt="S256 Web-Wallet" width="128">
 </p>
 
 <p align="center">
   <strong>The Official Web-Wallet for SHA256coin (S256)</strong><br>
-  Built with Flutter for Web
+  Self-custodial: keys are made and kept in your browser, and transactions are signed there.
 </p>
 
 <p align="center">
-  <a href="https://sha256coin.eu">Website</a> •
-  <a href="https://explorer.sha256coin.eu">Explorer</a>
+  <a href="CHANGELOG.MD"><img src="https://img.shields.io/badge/release-v3.2.0-1f6feb" alt="Release 3.2.0"></a>
+  <a href="https://github.com/sha256coin/web-wallet/actions/workflows/deploy.yml"><img src="https://github.com/sha256coin/web-wallet/actions/workflows/deploy.yml/badge.svg" alt="Deploy"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/Flutter-3.50-02569B?logo=flutter&logoColor=white" alt="Flutter 3.50">
+  <img src="https://img.shields.io/badge/platform-web-orange" alt="Platform: web">
+  <img src="https://img.shields.io/badge/keys-never%20leave%20your%20browser-success" alt="Keys never leave your browser">
 </p>
 
-## Current Version
-
-- **Release:** `v3.1.1`
-- **Package Version:** `3.1.1` (see `pubspec.yaml`)
-- **Release Notes:** `CHANGELOG.MD`
+<p align="center">
+  <a href="https://sha256coin.eu/web-wallet/"><img src="https://img.shields.io/badge/open-web%20wallet-f5a524" alt="Open the web wallet"></a>
+  <a href="https://sha256coin.eu"><img src="https://img.shields.io/badge/website-sha256coin.eu-f5a524" alt="Website"></a>
+  <a href="https://explorer.sha256coin.eu"><img src="https://img.shields.io/badge/explorer-S256-f5a524" alt="Block explorer"></a>
+  <a href="https://play.google.com/store/apps/details?id=eu.sha256coin.s256_wallet"><img src="https://img.shields.io/badge/Android-wallet-3DDC84?logo=android&logoColor=white" alt="Android wallet"></a>
+</p>
 
 ## Release Highlights (v3.2.0)
 
 - **Remembered wallet with a password:** "Remember Wallet On This Device" now locks the wallet with a password you choose (PBKDF2-SHA256 with 600,000 rounds and AES-GCM, in the browser's Web Crypto). After a reload you type the password instead of the seed phrase. Five wrong passwords, logging out, or 7 days without opening it delete the remembered copy. A wallet remembered by an earlier version asks once for a password or to turn "Remember" off.
 
-Earlier highlights (v3.1.1):
-
-- **Status line:** on a narrow window the line along the top (network, block, hashrate, peers, price, server) moves to the left by itself, in a loop. It pauses under the mouse, and can be dragged or scrolled with the wheel. It stays still when everything fits.
-- **Version label:** shown without a leading "v".
-- **Under the hood:** Flutter 3.50.1, current dependencies, an app-drawn QR code, and tests that check the wallet's cryptography against public test vectors.
-
-Earlier highlights (v3.1.0):
-
-- **Remembered wallet:** the 7 days now count from the last time you opened the wallet, not from when you switched it on.
-
-Earlier highlights (v3.0.1):
-
-- **Balance chart:** taller, with time along the bottom, a stepped line, gridlines with values, green and red markers for coins in and out, and a crosshair with date, balance and change. The values between the first and last point are now correct (it walks back from the confirmed balance, newest first).
-- **Network screen:** block height, hashrate, difficulty and peers as large figures, with the connection status and the server in use at the top.
-
-Earlier highlights (v3.0):
-
-- **New look ("Digital Platinum"):** matches sha256coin.eu, the explorer and the Android wallet. Dark theme only, bundled fonts (nothing loaded from Google), and a status line with connection, block height, hashrate, peers, price and server.
-- **Faster send:** a wallet with many UTXOs no longer makes one `gettxout` call per UTXO; the script comes from the `scantxoutset` answer.
-- **Price from the explorer:** no API key in the app; the last traded price is shown with its date when no market trades S256.
-
-Earlier highlights (v2.9):
-
-This release added an address book and payment requests, shared with the S256 Android wallet.
-
-- **Address book:** a Contacts tab with search, a contact picker in Send, and `.s256` import/export compatible with the Android wallet.
-- **Payment requests:** the Receive tab makes a `sha256coin:` QR code or a link that opens the wallet with the Send form filled in. The name in a request is shown as not verified, and a request that borrows a saved contact's name gets a warning.
-
-Earlier highlights (v2.8):
-
-- **Server connection:** choose which RPC server the wallet uses, with a "Custom server" badge and a "Reset to default" button. See [Choosing a server](#choosing-a-server).
-- **Fixed fee limits:** a wrong or dishonest server cannot make the wallet overpay.
-- **Stricter CSP:** no `unsafe-inline` / `unsafe-eval` in `script-src`.
-- **Trust model:** the README now describes what the wallet trusts and how to run your own server.
-
-Earlier highlights (v2.7):
-
-- **On-chain messages:** attach an optional note (up to 80 bytes) to a send, embedded via OP_RETURN, with a live byte counter and pre-send review since it's permanent and public.
-- **Advanced send parity:** richer send flow with robust fee handling, manual fee fallback, and clear transaction result metadata.
-- **Migration send parity:** stronger migration guardrails and batch migration handling.
-- **Signer hardening:** improved signature normalization and safer scriptCode derivation in signing internals.
-- **Session persistence controls:** optional encrypted remembered-session support with settings-level user control (password-locked since v3.2.0).
-
-For full version history and details, see `CHANGELOG.MD`.
+Earlier releases are described in [CHANGELOG.MD](CHANGELOG.MD).
 
 ---
 
@@ -79,12 +37,12 @@ For full version history and details, see `CHANGELOG.MD`.
 
 - **Client-Side Signing:** Transactions are signed locally in the browser; private keys and seed phrases are never sent to RPC endpoints.
 - **Zero-Trust Broadcast:** The node receives signed transaction hex only.
-- **Session Safety:** Default behavior is ephemeral session state; optional encrypted session persistence can be enabled by the user.
+- **Session Safety:** nothing is stored by default. "Remember Wallet On This Device" is optional and locked with your password (see [Trust model](#trust-model)).
 
 ## Technical Stack
 
 - **Derivation:** BIP39 mnemonic seed and BIP44 paths.
-- **Cryptography:** PointyCastle + SHA256/RIPEMD160 primitives.
+- **Cryptography:** PointyCastle (SHA-256, RIPEMD-160, secp256k1) for keys and signing; the browser's Web Crypto (PBKDF2, AES-GCM) for the remembered wallet.
 - **Frontend:** Flutter Web.
 - **Transport:** JSON-RPC over HTTPS.
 
@@ -97,6 +55,7 @@ For full version history and details, see `CHANGELOG.MD`.
 - **Coin Control:** manual UTXO selection for fee/privacy tuning.
 - **Address Book & Payment Requests:** saved contacts (`.s256` import/export) and `sha256coin:` request QR codes and links.
 - **Server Connection:** use the default RPC proxy or your own.
+- **Remember with a password:** optionally keep the wallet in this browser, locked with a password.
 - **Network Visibility:** integrated network info and health metrics.
 - **Balance Chart:** stepped balance history with transaction markers and a hover/touch readout.
 - **Price Tracking:** in-app S256/USD price display, from the explorer.
