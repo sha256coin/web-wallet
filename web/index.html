@@ -39,7 +39,12 @@
 
   <title>S256 Coin Web-Wallet</title>
 
-  <link rel="icon" type="image/png" href="favicon.png">
+  <!-- favicon.png is flutter_launcher_icons' 16x16 one, too small for most
+       screens; these are made from assets/logo.png and are not overwritten
+       when the launcher icons are generated again. -->
+  <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/Icon-192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
   <link rel="manifest" href="manifest.json">
 
   <style>
