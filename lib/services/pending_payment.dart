@@ -15,6 +15,9 @@ class PaymentCancel {
   double get fee => feeSats / 1e8;
 }
 
+/// Which of a payment and its cancel a block confirmed.
+enum Outcome { open, paid, cancelled }
+
 /// A signed payment, written down before it is broadcast. While it is on the
 /// list nobody knows yet whether the network has it. Holds no keys.
 class PendingPayment {
@@ -43,6 +46,16 @@ class PendingPayment {
   /// whichever of the two it confirms.
   final PaymentCancel? cancel;
 
+  /// Only for a payment with a [cancel]. Decided from the first confirmation
+  /// on, and watched until [PaymentChecker.finalDepth]: a chain
+  /// reorganisation can still change it.
+  final Outcome outcome;
+  final int confirmations;
+
+  /// The outcome the user was told. Differs from [outcome] after a
+  /// reorganisation, until the user has read it.
+  final Outcome told;
+
   const PendingPayment({
     required this.txid,
     required this.rawTx,
@@ -56,7 +69,16 @@ class PendingPayment {
     required this.createdAt,
     this.conflictHeight,
     this.cancel,
+    this.outcome = Outcome.open,
+    this.confirmations = 0,
+    this.told = Outcome.open,
   });
+
+  /// Nobody knows yet whether it goes through: new payments wait.
+  bool get isOpen => outcome == Outcome.open;
+
+  /// The network took back what the user was told.
+  bool get undone => told != Outcome.open && told != outcome;
 
   double get amount => amountSats / 1e8;
   double get fee => feeSats / 1e8;
@@ -65,10 +87,13 @@ class PendingPayment {
   /// What the network gets: change too small to pay out is part of the fee.
   int get paidFeeSats => feeSats + (changeSats <= 546 ? changeSats : 0);
 
-  PendingPayment withConflictHeight(int? height) => _copy(height, cancel);
-  PendingPayment withCancel(PaymentCancel? c) => _copy(conflictHeight, c);
+  PendingPayment withConflictHeight(int? height) => _copy(height, cancel, outcome, confirmations, told);
+  PendingPayment withCancel(PaymentCancel? c) => _copy(conflictHeight, c, outcome, confirmations, told);
+  PendingPayment withOutcome(Outcome o, int depth) =>
+      _copy(conflictHeight, cancel, o, depth, told == Outcome.open ? o : told);
+  PendingPayment withRead() => _copy(conflictHeight, cancel, outcome, confirmations, outcome);
 
-  PendingPayment _copy(int? height, PaymentCancel? c) => PendingPayment(
+  PendingPayment _copy(int? height, PaymentCancel? c, Outcome o, int depth, Outcome t) => PendingPayment(
         txid: txid,
         rawTx: rawTx,
         owners: owners,
@@ -81,6 +106,9 @@ class PendingPayment {
         createdAt: createdAt,
         conflictHeight: height,
         cancel: c,
+        outcome: o,
+        confirmations: depth,
+        told: t,
       );
 
   Map<String, dynamic> toJson() => {
@@ -97,6 +125,9 @@ class PendingPayment {
         if (conflictHeight != null) 'conflictHeight': conflictHeight,
         if (cancel != null)
           'cancel': {'txid': cancel!.txid, 'rawTx': cancel!.rawTx, 'feeSats': cancel!.feeSats},
+        'outcome': outcome.name,
+        'confirmations': confirmations,
+        'told': told.name,
       };
 
   factory PendingPayment.fromJson(Map<String, dynamic> j) => PendingPayment(
@@ -116,6 +147,9 @@ class PendingPayment {
               txid: c['txid'] as String, rawTx: c['rawTx'] as String, feeSats: c['feeSats'] as int),
           _ => null,
         },
+        outcome: Outcome.values.byName(j['outcome'] as String? ?? 'open'),
+        confirmations: j['confirmations'] as int? ?? 0,
+        told: Outcome.values.byName(j['told'] as String? ?? 'open'),
       );
 }
 
@@ -230,6 +264,9 @@ enum _Seen { inBlock, inMempool, never, unknown }
 class PaymentChecker {
   static const int conflictDepth = 6;
 
+  /// Confirmations after which the outcome of a cancel counts as final.
+  static const int finalDepth = 6;
+
   final RpcCall _rpc;
   final PendingPayments _payments;
   PaymentChecker(this._rpc, this._payments);
@@ -255,7 +292,7 @@ class PaymentChecker {
   /// it is broadcast. [PaymentStatus.unknown] means: on its way, and the
   /// original may still go through. [PaymentStatus.rejected]: nothing changed.
   Future<PaymentResult> cancel(PendingPayment payment, PaymentCancel cancel) async {
-    if (await _look(payment.txid) == _Seen.inBlock) {
+    if ((await _look(payment.txid)).seen == _Seen.inBlock) {
       return await _settled(payment, PaymentStatus.accepted);
     }
     var stored = false;
@@ -275,7 +312,7 @@ class PaymentChecker {
       final error = reply?['error'];
       if (error is Map && error['message'] is String) {
         final text = error['message'] as String;
-        if (!_alreadyThere(error['code'], text) && await _look(cancel.txid) == _Seen.never) {
+        if (!_alreadyThere(error['code'], text) && (await _look(cancel.txid)).seen == _Seen.never) {
           refused = 'The network did not accept the cancel. The original payment may still go through.';
         }
       }
@@ -312,7 +349,7 @@ class PaymentChecker {
         if (first && !reason.contains('missingorspent')) {
           return await _settled(payment, PaymentStatus.rejected, _refused(reason));
         }
-        if (first && await _look(payment.txid) == _Seen.never) {
+        if (first && (await _look(payment.txid)).seen == _Seen.never) {
           return await _settled(payment, PaymentStatus.rejected, _refused(reason));
         }
       }
@@ -345,25 +382,31 @@ class PaymentChecker {
         '${error['message']}'.contains('No such mempool or blockchain transaction');
   }
 
-  Future<_Seen> _look(String txid) async {
-    _Seen seen(Object? confirmations) =>
-        confirmations is num && confirmations > 0 ? _Seen.inBlock : _Seen.inMempool;
+  Future<({_Seen seen, int depth})> _look(String txid) async {
+    ({_Seen seen, int depth}) at(Object? confirmations) =>
+        confirmations is num && confirmations > 0
+            ? (seen: _Seen.inBlock, depth: confirmations.toInt())
+            : (seen: _Seen.inMempool, depth: 0);
     try {
       final reply = await _rpc('getrawtransaction', [txid, true]);
       final tx = reply?['result'];
-      if (tx is Map && tx['txid'] == txid) return seen(tx['confirmations']);
-      if (_isDefiniteNo(reply)) return _Seen.never;
+      if (tx is Map && tx['txid'] == txid) {
+        // In a block that the network has dropped, and not in the mempool.
+        if (tx['blockhash'] is String && tx['confirmations'] == 0) return (seen: _Seen.never, depth: 0);
+        return at(tx['confirmations']);
+      }
+      if (_isDefiniteNo(reply)) return (seen: _Seen.never, depth: 0);
 
       // No index on this node: an unspent output of it is proof as well.
       for (var vout = 0; vout < 3; vout++) {
         final out = await _rpc('gettxout', [txid, vout, true]);
         final coin = out?['result'];
-        if (out?['error'] == null && coin is Map) return seen(coin['confirmations']);
+        if (out?['error'] == null && coin is Map) return at(coin['confirmations']);
       }
     } catch (_) {
       // The lookup itself failed.
     }
-    return _Seen.unknown;
+    return (seen: _Seen.unknown, depth: 0);
   }
 
   /// Looks the payment up. Takes it off the list once its fate is certain.
@@ -371,14 +414,21 @@ class PaymentChecker {
     try {
       final payment = await _current(listed);
       final cancel = payment.cancel;
-      final original = await _look(payment.txid);
-      // While cancelling, the mempool proves nothing: either can replace the other.
-      if (original == _Seen.inBlock || (original == _Seen.inMempool && cancel == null)) {
-        return await _settled(payment, PaymentStatus.accepted);
-      }
-      if (cancel != null) {
-        final back = await _look(cancel.txid);
-        if (back == _Seen.inBlock) return await _settled(payment, PaymentStatus.cancelled);
+      final (seen: original, :depth) = await _look(payment.txid);
+      if (cancel == null) {
+        if (original == _Seen.inBlock || original == _Seen.inMempool) {
+          return await _settled(payment, PaymentStatus.accepted);
+        }
+      } else {
+        // The mempool proves nothing here: either can replace the other.
+        if (original == _Seen.inBlock) return await _decided(payment, Outcome.paid, depth);
+        final (seen: back, depth: backDepth) = await _look(cancel.txid);
+        if (back == _Seen.inBlock) return await _decided(payment, Outcome.cancelled, backDepth);
+        if (original == _Seen.unknown || back == _Seen.unknown) return _asKnown(payment);
+        if (!payment.isOpen) {
+          // A reorganisation dropped the block that had decided it.
+          await _payments.change(payment.txid, (p) => p.withOutcome(Outcome.open, 0));
+        }
         if (back != _Seen.never) return const PaymentResult(PaymentStatus.unknown);
       }
       if (original != _Seen.never) return const PaymentResult(PaymentStatus.unknown);
@@ -412,6 +462,25 @@ class PaymentChecker {
       // The lookup itself failed.
     }
     return const PaymentResult(PaymentStatus.unknown);
+  }
+
+  static PaymentResult _asKnown(PendingPayment payment) => PaymentResult(switch (payment.outcome) {
+        Outcome.open => PaymentStatus.unknown,
+        Outcome.paid => PaymentStatus.accepted,
+        Outcome.cancelled => PaymentStatus.cancelled,
+      });
+
+  /// A block confirmed one of the two, [depth] blocks deep.
+  Future<PaymentResult> _decided(PendingPayment payment, Outcome outcome, int depth) async {
+    final now = payment.withOutcome(outcome, depth);
+    // After a reorganisation it stays until the user has read it.
+    if (depth >= finalDepth && !now.undone) {
+      return _settled(payment, _asKnown(now).status);
+    }
+    if (payment.outcome != outcome || payment.confirmations != depth) {
+      await _payments.change(payment.txid, (p) => p.withOutcome(outcome, depth));
+    }
+    return _asKnown(now);
   }
 
   Future<PaymentResult> _settled(PendingPayment payment, PaymentStatus status, [String? reason]) async {

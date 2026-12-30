@@ -27,6 +27,7 @@ class WalletProvider with ChangeNotifier {
   late final PendingPayments _payments =
       PendingPayments(_storage.pendingPayments, allowMemoryOnly: true);
   List<PendingPayment> _unknownPayments = [];
+  List<PendingPayment> _watchedPayments = [];
   final Set<String> _checkedPayments = {};
   bool _isCheckingPayments = false;
   bool _isSending = false;
@@ -64,6 +65,9 @@ class WalletProvider with ChangeNotifier {
   bool get isCheckingEndpoint => _isCheckingEndpoint;
 
   List<PendingPayment> get unknownPayments => _unknownPayments;
+
+  /// Confirmed or cancelled, but not deep enough yet to be final.
+  List<PendingPayment> get watchedPayments => _watchedPayments;
   bool get isCheckingPayments => _isCheckingPayments;
 
   WalletService get walletService => _walletService;
@@ -513,7 +517,7 @@ class WalletProvider with ChangeNotifier {
   /// True when the balance is up to date. On a failure the last one is kept.
   Future<bool> refreshBalance() async {
       if (_wallet == null) return false;
-      if (_unknownPayments.isNotEmpty) await checkUnknownPayments();
+      if (_unknownPayments.isNotEmpty || _watchedPayments.isNotEmpty) await checkUnknownPayments();
       if (_wallet == null) return false;
 
       final epoch = _endpointEpoch;
@@ -560,13 +564,26 @@ class WalletProvider with ChangeNotifier {
     if (address == null) return;
     final list = await _payments.forAddress(address);
     if (_wallet?.address != address) return;
-    _unknownPayments = list;
+    _unknownPayments = list.where((p) => p.isOpen).toList();
+    _watchedPayments = list.where((p) => !p.isOpen).toList();
     _paymentTimer?.cancel();
     if (list.isNotEmpty) {
-      _paymentTimer = Timer(const Duration(seconds: 20), checkUnknownPayments);
+      _paymentTimer =
+          Timer(Duration(seconds: _unknownPayments.isEmpty ? 60 : 20), checkUnknownPayments);
     }
     notifyListeners();
   }
+
+  /// What a chain reorganisation did to a payment that was settled before.
+  static String reorgText(PendingPayment p) => switch (p.outcome) {
+        Outcome.paid => 'The network changed its last blocks. The original payment went through '
+            'after all, so it is not cancelled. If you paid again in the meantime, the '
+            'recipient may get both payments.',
+        Outcome.cancelled => 'The network changed its last blocks. The payment was cancelled after '
+            'all, and the recipient did not get it. The coins are back in your wallet.',
+        Outcome.open => 'The network changed its last blocks, so nothing is decided anymore. '
+            'The original payment may still go through.',
+      };
 
   /// Asks the network about payments with an unknown status.
   Future<void> checkUnknownPayments() => _settlePayments((checker, p) => checker.check(p));
@@ -602,6 +619,13 @@ class WalletProvider with ChangeNotifier {
         q.txid == p.txid ? checker.cancel(q, signCancel(q, quote, wif)) : checker.check(q));
   }
 
+  /// The user has read that a reorganisation changed the outcome.
+  Future<void> markPaymentRead(PendingPayment p) async {
+    await _payments.change(p.txid, (q) => q.outcome == p.outcome ? q.withRead() : q);
+    if (_message.contains(reorgText(p))) _message = '';
+    await _loadUnknownPayments();
+  }
+
   /// Sends the same signed payments again; they can never pay twice.
   Future<void> resendUnknownPayments() => _settlePayments((checker, p) => checker.resend(p));
 
@@ -619,7 +643,14 @@ class WalletProvider with ChangeNotifier {
       for (final p in await _payments.forAddress(address)) {
         final result = await step(checker, p);
         if (_wallet?.address != address) return;
-        if (result.status == PaymentStatus.accepted) {
+        final now = await _payments.find(p.txid);
+        if (now != null && now.undone && now.outcome != p.outcome) {
+          settled = true; // the coins changed
+          _message = '⚠️ ${reorgText(now)}';
+        } else if (!p.isOpen) {
+          // Told already; it is only watched.
+          if (now != null && now.outcome != p.outcome) settled = true;
+        } else if (result.status == PaymentStatus.accepted) {
           settled = true;
           _localPendingTxs.add(p.txid);
           final tried = p.cancel != null;
@@ -1174,6 +1205,7 @@ class WalletProvider with ChangeNotifier {
     void logout({bool forgetRemembered = true}) {
       _wallet = null;
       _unknownPayments = [];
+      _watchedPayments = [];
       _paymentTimer?.cancel();
       _isLoading = false;
       _message = '';
@@ -1461,8 +1493,10 @@ class WalletProvider with ChangeNotifier {
       int words = 12,
       bool skipSweep = false,
       bool preferBatchSweep = false,
+      required bool oldKeySaved,
     }) async {
       if (_wallet == null || _wallet!.type != WalletType.wif) return false;
+      if (!oldKeySaved) return false;
 
       _isLoading = true;
       _message = '⏳ Generating new seed phrase...';
@@ -1486,6 +1520,8 @@ class WalletProvider with ChangeNotifier {
           ? 'a payment with an unknown status has to be settled first.'
           : !balanceFresh || !latestWallet.balanceKnown
               ? 'your balance could not be checked. Please try again in a moment.'
+              : _watchedPayments.isNotEmpty
+              ? 'a cancelled payment is not final yet. Try again in a few blocks.'
               : latestWallet.immatureBalance > 0
                   ? 'you have ${latestWallet.immatureBalance.toStringAsFixed(8)} S256 in mining '
                       'rewards that cannot be moved yet. Try again when they are spendable.'

@@ -121,6 +121,20 @@ void main() {
     await online(after.checkUnknownPayments);
     expect(after.unknownPayments, isEmpty);
     expect(after.message, startsWith('✅ Cancelled.'));
+
+    // A reorganisation: the original is in the new chain.
+    node.reorg(1);
+    node.mempool[payment.txid] = payment.inputs;
+    node.mine([payment.txid]);
+    final later = await openTab();
+    await online(later.checkUnknownPayments);
+    // Another open tab may have seen it first: the card shows it in both.
+    final told = later.watchedPayments.single;
+    expect(told.undone, isTrue);
+    expect(WalletProvider.reorgText(told), contains('The original payment went through after all'));
+    await later.markPaymentRead(later.watchedPayments.single);
+    expect(later.watchedPayments.single.undone, isFalse);
+    expect(later.message, isNot(contains('changed its last blocks')));
   });
 
   test('a batch that stops never goes on as a single payment', () async {
@@ -143,7 +157,7 @@ void main() {
     test('lost reply: the new seed is kept and shown, the payment can be repeated', () async {
       final p = await openTab();
       node.broadcast = Broadcast.requestLost;
-      expect(await online(p.migrateToSeed), isTrue);
+      expect(await online(() => p.migrateToSeed(oldKeySaved: true)), isTrue);
       expect(p.wallet!.type, WalletType.seed);
       expect(p.wallet!.mnemonic, isNotEmpty);
       expect(p.message, contains('Back up the new seed now'));
@@ -156,10 +170,18 @@ void main() {
       expect(p.unknownPayments, isEmpty);
     });
 
+    test('old key not confirmed as saved: nothing is sent or replaced', () async {
+      final p = await openTab();
+      expect(await online(() => p.migrateToSeed(oldKeySaved: false)), isFalse);
+      expect(p.wallet!.address, wallet['address']);
+      expect(p.wallet!.privateKey, wif);
+      expect(node.received, isEmpty);
+    });
+
     test('balance not readable: nothing changes', () async {
       final p = await openTab();
       node.override['scantxoutset'] = 503;
-      expect(await online(p.migrateToSeed), isFalse);
+      expect(await online(() => p.migrateToSeed(oldKeySaved: true)), isFalse);
       expect(p.wallet!.privateKey, wif);
       expect(p.message, contains('could not be checked'));
       expect(node.received, isEmpty);
@@ -168,7 +190,7 @@ void main() {
     test('mining rewards that cannot move yet: nothing changes', () async {
       node.addCoin('03' * 32, 50.0, script, coinbase: true);
       final p = await openTab();
-      expect(await online(p.migrateToSeed), isFalse);
+      expect(await online(() => p.migrateToSeed(oldKeySaved: true)), isFalse);
       expect(p.wallet!.privateKey, wif);
       expect(p.message, contains('mining rewards'));
     });

@@ -567,7 +567,7 @@ class WalletService {
 
     // An earlier payment with an unknown status may still go through: a new
     // one could pay twice.
-    final open = await payments.forAddress(fromAddress);
+    final open = (await payments.forAddress(fromAddress)).where((p) => p.isOpen).toList();
     if (open.isNotEmpty) {
       return {'success': false, 'blocked': true, 'message': blockedMessage(open)};
     }

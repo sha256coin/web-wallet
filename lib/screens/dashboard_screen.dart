@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../config.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import '../widgets/old_key_dialog.dart';
 import '../widgets/qr_code_view.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../providers/wallet_provider.dart';
@@ -1202,7 +1203,16 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                   preferBatchSweep = true;
                 }
 
+                // Last, before anything is created, sent or replaced.
+                if (!dashboardContext.mounted) return;
+                final old = provider.wallet;
+                if (old == null) return;
+                final oldKeySaved = await showOldKeyDialog(dashboardContext,
+                    address: old.address, privateKey: old.privateKey);
+                if (!oldKeySaved) return;
+
                 final success = await provider.migrateToSeed(
+                  oldKeySaved: oldKeySaved,
                   words: _migrationSeedWords,
                   preferBatchSweep: preferBatchSweep,
                 );

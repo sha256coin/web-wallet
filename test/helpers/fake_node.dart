@@ -27,7 +27,8 @@ class FakeNode {
   int height = 1000;
   final Map<String, Map<String, dynamic>> coins = {}; // "txid:vout" -> scan entry
   final Map<String, List<String>> mempool = {}; // txid -> inputs
-  final Set<String> confirmed = {};
+  final Map<String, int> confirmed = {}; // txid -> block height
+  final Map<String, Map<String, Map<String, dynamic>>> _spent = {}; // txid -> its coins
   final Map<String, int> fees = {}; // txid -> sats
   bool txIndex = true;
 
@@ -56,11 +57,25 @@ class FakeNode {
     height++;
     for (final id in txids.toList()) {
       for (final input in mempool.remove(id) ?? const <String>[]) {
-        coins.remove(input);
+        final coin = coins.remove(input);
+        if (coin != null) (_spent[id] ??= {})[input] = coin;
       }
-      confirmed.add(id);
+      confirmed[id] = height;
     }
   }
+
+  /// A chain reorganisation drops the last [blocks] blocks. Their payments are
+  /// not in the new chain, and not in the mempool either.
+  void reorg(int blocks) {
+    height -= blocks;
+    for (final id in [...confirmed.keys]) {
+      if (confirmed[id]! <= height) continue;
+      confirmed.remove(id);
+      coins.addAll(_spent.remove(id) ?? {});
+    }
+  }
+
+  int _depth(String id) => confirmed.containsKey(id) ? height - confirmed[id]! + 1 : 0;
 
   http.Client get client => MockClient(_handle);
 
@@ -97,10 +112,10 @@ class FakeNode {
         return _ok(mempool.keys.toList());
       case 'getrawtransaction':
         final id = params[0] as String;
-        if (mempool.containsKey(id) || (txIndex && confirmed.contains(id))) {
+        if (mempool.containsKey(id) || (txIndex && confirmed.containsKey(id))) {
           return _ok({
             'txid': id,
-            if (confirmed.contains(id)) 'confirmations': 1,
+            if (confirmed.containsKey(id)) 'confirmations': _depth(id),
             'vin': [
               for (final i in mempool[id] ?? const <String>[])
                 {'txid': i.split(':')[0], 'vout': int.parse(i.split(':')[1])},
@@ -113,8 +128,8 @@ class FakeNode {
             : 'No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries.');
       case 'gettxout':
         final id = params[0] as String;
-        if (params[2] == true && params[1] == 0 && (mempool.containsKey(id) || confirmed.contains(id))) {
-          return _ok({'value': 1.0, 'confirmations': confirmed.contains(id) ? 1 : 0});
+        if (params[2] == true && params[1] == 0 && (mempool.containsKey(id) || confirmed.containsKey(id))) {
+          return _ok({'value': 1.0, 'confirmations': _depth(id)});
         }
         final coin = coins['$id:${params[1]}'];
         return _ok(coin == null ? null : {'value': coin['amount'], 'scriptPubKey': {'hex': coin['scriptPubKey']}});
@@ -138,7 +153,7 @@ class FakeNode {
 
     final tx = decode(raw);
     if (!mempool.containsKey(tx.txid)) {
-      if (confirmed.contains(tx.txid)) {
+      if (confirmed.containsKey(tx.txid)) {
         return _error(-27, 'Transaction outputs already in utxo set');
       }
       if (tx.inputs.any((i) => !coins.containsKey(i))) {

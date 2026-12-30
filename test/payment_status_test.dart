@@ -272,6 +272,13 @@ void main() {
 
         node.mine([back.txid]);
         expect(await check(), PaymentStatus.cancelled);
+        // New payments may go out now, and both are watched until 6 confirmations.
+        expect((await send(0.1))['success'], isTrue);
+        node.height += 4;
+        expect(await check(), PaymentStatus.cancelled);
+        expect((await stored()).confirmations, 5);
+        node.height += 1;
+        expect(await check(), PaymentStatus.cancelled);
         expect(await payments.forAddress(address), isEmpty);
       });
     }
@@ -286,7 +293,78 @@ void main() {
       expect(await check(), PaymentStatus.unknown); // the mempool proves nothing now
       node.mine([lost.txid]);
       expect(await check(), PaymentStatus.accepted);
+      expect((await send(0.1))['success'], isTrue);
+      node.height += 5;
+      expect(await check(), PaymentStatus.accepted);
       expect(await payments.forAddress(address), isEmpty);
+    });
+
+    test('a reorganisation brings the original back: told, and kept until read', () async {
+      await unknownPayment(reached: true);
+      await cancel();
+      final back = (await stored()).cancel!;
+      node.mine([back.txid]);
+      node.height += 1;
+      expect(await check(), PaymentStatus.cancelled);
+
+      node.reorg(2);
+      expect(await check(), PaymentStatus.unknown);
+      expect((await stored()).isOpen, isTrue);
+      expect((await stored()).undone, isTrue);
+      expect((await send(0.1))['blocked'], isTrue);
+
+      node.mempool[lost.txid] = lost.inputs;
+      node.mine([lost.txid]);
+      payments = PendingPayments(store); // the app was closed in between
+      expect(await check(), PaymentStatus.accepted);
+      expect((await stored()).undone, isTrue);
+      expect((await send(0.1))['success'], isTrue);
+      node.height += 20;
+      expect(await check(), PaymentStatus.accepted);
+      expect((await stored()).outcome, Outcome.paid); // not read yet
+      await payments.change(lost.txid, (p) => p.withRead());
+      expect(await check(), PaymentStatus.accepted);
+      expect(await payments.forAddress(address), isEmpty);
+    });
+
+    test('a reorganisation from paid to cancelled is told as well', () async {
+      await unknownPayment(reached: true);
+      await cancel();
+      final back = (await stored()).cancel!;
+      node.mempool
+        ..clear()
+        ..[lost.txid] = lost.inputs;
+      node.mine([lost.txid]);
+      expect(await check(), PaymentStatus.accepted);
+      node.reorg(1);
+      node.mempool[back.txid] = lost.inputs;
+      node.mine([back.txid]);
+      expect(await check(), PaymentStatus.cancelled);
+      expect((await stored()).undone, isTrue);
+    });
+
+    test('a reorganisation that confirms the cancel again changes nothing', () async {
+      await unknownPayment(reached: true);
+      await cancel();
+      final back = (await stored()).cancel!;
+      node.mine([back.txid]);
+      await check();
+      node.reorg(1);
+      await check();
+      node.mempool[back.txid] = lost.inputs;
+      node.mine([back.txid]);
+      expect(await check(), PaymentStatus.cancelled);
+      expect((await stored()).undone, isFalse);
+    });
+
+    test('server away while watching: nothing is taken back', () async {
+      await unknownPayment(reached: true);
+      await cancel();
+      node.mine([(await stored()).cancel!.txid]);
+      await check();
+      node.override['*'] = 503;
+      expect(await check(), PaymentStatus.cancelled);
+      expect((await stored()).undone, isFalse);
     });
 
     test('original confirmed just before: paid, no cancel is sent', () async {

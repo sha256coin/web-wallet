@@ -69,11 +69,12 @@ class PaymentStatusCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final provider = context.watch<WalletProvider>();
     final payments = provider.unknownPayments;
-    if (payments.isEmpty) return const SizedBox.shrink();
+    final watched = [for (final p in provider.watchedPayments) _watchedCard(provider, p)];
+    if (payments.isEmpty) return Column(children: watched);
     final busy = provider.isCheckingPayments;
     final cancelling = payments.any((p) => p.cancel != null);
 
-    return Padding(
+    final card = Padding(
       padding: const EdgeInsets.fromLTRB(24, 8, 24, 8),
       child: HudCard(
         borderColor: S256Colors.accent,
@@ -107,6 +108,8 @@ class PaymentStatusCard extends StatelessWidget {
               "Don't create a new payment: the wallet keeps checking this one.",
               style: const TextStyle(color: S256Colors.textLight, fontSize: 13),
             ),
+            for (final p in payments)
+              if (p.undone) _reorgNote(p),
             const SizedBox(height: 12),
             Wrap(
               spacing: 12,
@@ -129,6 +132,60 @@ class PaymentStatusCard extends StatelessWidget {
                   : '"Send again" repeats the same payment. It can never be paid twice.',
               style: const TextStyle(color: S256Colors.textLight, fontSize: 12),
             ),
+          ],
+        ),
+      ),
+    );
+    return Column(children: [card, ...watched]);
+  }
+
+  static Widget _reorgNote(PendingPayment p) => Padding(
+        padding: const EdgeInsets.only(top: 8),
+        child: Text(
+          WalletProvider.reorgText(p),
+          style: const TextStyle(color: S256Colors.accent, fontSize: 13, fontWeight: FontWeight.w600),
+        ),
+      );
+
+  Widget _watchedCard(WalletProvider provider, PendingPayment p) {
+    final cancelled = p.outcome == Outcome.cancelled;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 8, 24, 8),
+      child: HudCard(
+        borderColor: p.undone ? S256Colors.accent : S256Colors.lineStrong,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            HudLabel(cancelled ? 'Cancelled' : 'Paid'),
+            const SizedBox(height: 10),
+            Text(
+              '${p.amount.toStringAsFixed(8)} S256 to ${_short(p.toAddress)}',
+              style: const TextStyle(color: S256Colors.text, fontSize: 14, fontWeight: FontWeight.w600),
+            ),
+            if (p.undone)
+              _reorgNote(p)
+            else ...[
+              const SizedBox(height: 8),
+              Text(
+                cancelled
+                    ? 'The coins are back in your wallet, minus the network fee. You can send again.'
+                    : 'The payment went through before it could be cancelled. You can send again.',
+                style: const TextStyle(color: S256Colors.textLight, fontSize: 13),
+              ),
+            ],
+            const SizedBox(height: 8),
+            Text(
+              p.confirmations >= PaymentChecker.finalDepth
+                  ? 'This is final.'
+                  : '${p.confirmations} of ${PaymentChecker.finalDepth} confirmations. '
+                      'The wallet keeps watching until then.',
+              style: const TextStyle(color: S256Colors.textLight, fontSize: 12),
+            ),
+            if (p.undone)
+              TextButton(
+                onPressed: () => provider.markPaymentRead(p),
+                child: const Text('I understand'),
+              ),
           ],
         ),
       ),
