@@ -14,6 +14,7 @@ import 'pending_payment.dart';
 import '../services/s256_signer.dart';
 import 'rpc_errors.dart';
 import '../services/fee_guard.dart';
+import 'seed_phrase.dart';
 
 class WalletService {
   /// Mining rewards can be spent from this many confirmations, the same
@@ -51,7 +52,9 @@ class WalletService {
     return (await getWalletFromMnemonic(mnemonic))!;
     }
 
-    Future<Map<String, String>?> getWalletFromMnemonic(String mnemonic) async {
+    /// The returned phrase is the tidied one; that is the one to keep.
+    Future<Map<String, String>?> getWalletFromMnemonic(String input) async {
+    final mnemonic = normalizeSeedPhrase(input);
     if (!bip39.validateMnemonic(mnemonic)) return null;
 
     final seed = await bip39.mnemonicToSeed(mnemonic);

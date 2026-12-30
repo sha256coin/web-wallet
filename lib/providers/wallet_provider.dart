@@ -13,6 +13,7 @@ import '../services/rpc_endpoint.dart';
 import '../services/rpc_endpoint_verifier.dart';
 import '../services/reachability_probe.dart';
 import '../config.dart';
+import '../services/seed_phrase.dart';
 
 class WalletProvider with ChangeNotifier {
   final WalletService _walletService = WalletService();
@@ -351,7 +352,7 @@ class WalletProvider with ChangeNotifier {
         _wallet = WalletModel(
           address: walletData['address']!,
           privateKey: walletData['privateKey']!,
-          mnemonic: value,
+          mnemonic: walletData['mnemonic'],
           type: WalletType.seed,
         );
       } else if (type == 'wif') {
@@ -1226,6 +1227,12 @@ class WalletProvider with ChangeNotifier {
       bool persistSession = true,
       bool showLoadedMessage = true,
     }) async {
+      final problem = seedPhraseProblem(mnemonic);
+      if (problem != null) {
+        _message = '❌ $problem';
+        notifyListeners();
+        return false;
+      }
       _isLoading = true;
       _message = '⏳ Loading wallet...';
       _rpcUnavailable = false;
@@ -1245,7 +1252,7 @@ class WalletProvider with ChangeNotifier {
 
       final walletData = await _walletService.getWalletFromMnemonic(mnemonic);
       if (walletData == null) {
-        _message = '❌ Invalid Seed Phrase';
+        _message = '❌ This seed phrase is wrong.';
         _isLoading = false;
         notifyListeners();
         return false;
@@ -1269,7 +1276,7 @@ class WalletProvider with ChangeNotifier {
         _wallet = WalletModel(
           address: address,
           privateKey: wif,
-          mnemonic: mnemonic,
+          mnemonic: walletData['mnemonic'],
           type: WalletType.seed,
           balanceKnown: walletBalances != null,
           balance: walletBalances?['balance'] ?? 0.0,
@@ -1332,7 +1339,9 @@ class WalletProvider with ChangeNotifier {
       try {
         final address = _walletService.getAddressFromWif(wif);
         if (address == null) {
-          _message = '❌ Invalid WIF Private Key';
+          _message = looksLikeSeedPhrase(wif)
+              ? '❌ This looks like a seed phrase. Go back and choose "Seed Phrase Wallet".'
+              : '❌ Invalid WIF Private Key';
           _isLoading = false;
           notifyListeners();
           return false;

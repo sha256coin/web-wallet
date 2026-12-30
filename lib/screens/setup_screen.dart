@@ -206,6 +206,10 @@ import '../widgets/rpc_endpoint_dialog.dart';
               TextField(
                 controller: _inputController,
                 maxLines: widget.useSeed ? 3 : 1,
+                textCapitalization: TextCapitalization.none,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
                 decoration: InputDecoration(
                   hintText: widget.useSeed 
                     ? 'Enter your 12 or 24 word seed phrase...'

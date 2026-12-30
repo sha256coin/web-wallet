@@ -26,6 +26,7 @@ import '../widgets/status_strip.dart';
 import '../widgets/rpc_endpoint_dialog.dart';
 import '../widgets/remember_password_dialog.dart';
 import 'network_info_screen.dart';
+import '../services/seed_phrase.dart';
 
   class DashboardScreen extends StatefulWidget {
     const DashboardScreen({super.key});
@@ -3955,7 +3956,9 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
         ListTile(
           onTap: () => _showBackupDialog(context, provider),
           title: const Text('Backup Wallet'),
-          subtitle: const Text('View your seed phrase or private key'),
+          subtitle: Text(provider.wallet!.type == WalletType.seed
+              ? 'View your seed phrase and private key'
+              : 'View your private key, the only backup of this wallet'),
           trailing: const Icon(Icons.security_rounded),
         ),
         const Divider(),
@@ -4054,13 +4057,11 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
               decoration: BoxDecoration(color: S256Colors.darkBg, borderRadius: S256Theme.borderRadius),
               child: SelectableText(wallet.privateKey, style: const TextStyle(fontFamily: S256Theme.mono)),
             ),
-            if (wallet.type == WalletType.seed) ...[
-              const SizedBox(height: 12),
-              const Text(
-                'This WIF key is derived from your seed and controls ONLY the current address. The Seed Phrase is the primary backup.',
-                style: TextStyle(color: S256Colors.textLight, fontSize: 12, fontStyle: FontStyle.italic),
-              ),
-            ],
+            const SizedBox(height: 12),
+            Text(
+              privateKeyBackupNote(hasSeedPhrase: wallet.type == WalletType.seed),
+              style: const TextStyle(color: S256Colors.textLight, fontSize: 12, fontStyle: FontStyle.italic),
+            ),
           ],
         ),
         actions: [

@@ -155,6 +155,25 @@ void main() {
     expect(node.received, hasLength(1));
   }, timeout: const Timeout(Duration(minutes: 3))); // 120 signatures, slow in debug mode
 
+  test('seed phrase: capitals and spaces do not matter, a wrong one is named as such', () async {
+    final phrase = '${'abandon ' * 11}about';
+    final p = WalletProvider();
+    open.add(p);
+    expect(await online(() => p.loadSeedWallet('Abandon\n  ${phrase.substring(8)} ')), isTrue);
+    expect(p.wallet!.address, 's21qmxrw6qdh5g3ztfcwm0et5l8mvws4eva20fdh95');
+    expect(p.wallet!.mnemonic, phrase);
+
+    final q = WalletProvider();
+    open.add(q);
+    expect(await online(() => q.loadSeedWallet(phrase.replaceFirst('about', 'ability'))), isFalse);
+    expect(q.message, contains('This seed phrase is wrong'));
+    expect(await online(() => q.loadWifWallet(phrase)), isFalse);
+    expect(q.message, contains('looks like a seed phrase'));
+    expect(await online(() => q.loadWifWallet(wif.toLowerCase())), isFalse);
+    expect(q.message, contains('Invalid WIF Private Key'));
+    expect(q.wallet, isNull);
+  });
+
   group('switching to a seed phrase', () {
     test('lost reply: the new seed is kept and shown, the payment can be repeated', () async {
       final p = await openTab();
