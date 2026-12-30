@@ -5,6 +5,8 @@ import 'package:bech32/bech32.dart';
 import 'package:base_x/base_x.dart';
 import 'package:bip32/bip32.dart' as bip32;
 
+import 'ecdsa_sign.dart';
+
   class S256TxInput {
     final String txid;
     final int vout;
@@ -73,8 +75,7 @@ import 'package:bip32/bip32.dart' as bip32;
         
         final Uint8List txHash = _doubleSha256(preimage);
         
-        // Sign using BIP32's optimized, web-safe internal engine
-        final Uint8List rawSig = node.sign(txHash);
+        final Uint8List rawSig = ecdsaSign(txHash, privKeyBytes);
         final Uint8List derSig = _normalizeToDer(rawSig);
         
         final Uint8List sigWithHashType = Uint8List(derSig.length + 1);
@@ -85,7 +86,17 @@ import 'package:bip32/bip32.dart' as bip32;
         inputs[i].witness = [sigWithHashType, pubKey];
       }
 
-      return HEX.encode(_serializeSegWitTransaction(inputs, outputs));
+      return HEX.encode(_serializeTransaction(inputs, outputs, withWitness: true));
+    }
+
+    /// The transaction id: known before broadcasting, and not changed by the
+    /// signatures (all inputs are native SegWit).
+    static String transactionId({
+      required List<S256TxInput> inputs,
+      required List<S256TxOutput> outputs,
+    }) {
+      final hash = _doubleSha256(_serializeTransaction(inputs, outputs, withWitness: false));
+      return HEX.encode(hash.reversed.toList());
     }
 
       static Uint8List scriptFromAddress(String address) {
@@ -201,12 +212,15 @@ import 'package:bip32/bip32.dart' as bip32;
       return builder.toBytes();
     }
 
-    static Uint8List _serializeSegWitTransaction(List<S256TxInput> inputs, List<S256TxOutput> outputs) {
+    static Uint8List _serializeTransaction(List<S256TxInput> inputs, List<S256TxOutput> outputs,
+        {required bool withWitness}) {
       final builder = _BytesBuilder();
       
       builder.writeUint32(1);    
-      builder.writeByte(0x00);   
-      builder.writeByte(0x01);   
+      if (withWitness) {
+        builder.writeByte(0x00);
+        builder.writeByte(0x01);
+      }
 
       builder.writeVarInt(inputs.length);
       for (final input in inputs) {
@@ -224,7 +238,7 @@ import 'package:bip32/bip32.dart' as bip32;
         builder.writeBytes(output.scriptPubKey);
       }
 
-      for (final input in inputs) {
+      for (final input in withWitness ? inputs : const <S256TxInput>[]) {
         final witnessList = input.witness ?? [];
         builder.writeVarInt(witnessList.length);
         for (final item in witnessList) {
@@ -432,4 +446,4 @@ import 'package:bip32/bip32.dart' as bip32;
     }
 
     Uint8List toBytes() => Uint8List.fromList(_bytes);
-  }
+  }

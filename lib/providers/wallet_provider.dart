@@ -2,6 +2,8 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import '../models/wallet_model.dart';
 import '../models/transaction_model.dart';
+import '../services/pending_payment.dart';
+import '../services/rpc_errors.dart';
 import '../services/wallet_service.dart';
 import '../services/storage_service.dart';
 import '../services/session_vault.dart';
@@ -18,6 +20,15 @@ class WalletProvider with ChangeNotifier {
   static const int _maxMigrationSweepInputs = 120;
   static const int _maxMigrationSweepVbytes = 90000;
   static const int _maxCoinControlUtxos = 1500;
+
+  // Payments whose fate is not known yet. Kept in the browser, so they are
+  // still here after the tab was closed in the middle of a send.
+  late final PendingPayments _payments =
+      PendingPayments(_storage.pendingPayments, allowMemoryOnly: true);
+  List<PendingPayment> _unknownPayments = [];
+  bool _isCheckingPayments = false;
+  bool _isSending = false;
+  Timer? _paymentTimer;
 
   WalletModel? _wallet;
   bool _isLoading = false;
@@ -49,6 +60,9 @@ class WalletProvider with ChangeNotifier {
   bool get usingCustomEndpoint => !RpcEndpointUrl.isDefault(_rpcUrl);
   String get rpcHostLabel => RpcEndpointUrl.hostLabel(_rpcUrl);
   bool get isCheckingEndpoint => _isCheckingEndpoint;
+
+  List<PendingPayment> get unknownPayments => _unknownPayments;
+  bool get isCheckingPayments => _isCheckingPayments;
 
   WalletService get walletService => _walletService;
   WalletModel? get wallet => _wallet;
@@ -333,9 +347,6 @@ class WalletProvider with ChangeNotifier {
           privateKey: walletData['privateKey']!,
           mnemonic: value,
           type: WalletType.seed,
-          balance: 0.0,
-          unconfirmedBalance: 0.0,
-          isPending: false,
         );
       } else if (type == 'wif') {
         final address = _walletService.getAddressFromWif(value);
@@ -345,9 +356,6 @@ class WalletProvider with ChangeNotifier {
           address: address,
           privateKey: value,
           type: WalletType.wif,
-          balance: 0.0,
-          unconfirmedBalance: 0.0,
-          isPending: false,
         );
       } else {
         return false;
@@ -355,6 +363,7 @@ class WalletProvider with ChangeNotifier {
 
       _isLoading = false;
       _message = '';
+      _loadUnknownPayments();
       refreshBalance();
       fetchTransactions();
       return true;
@@ -491,54 +500,115 @@ class WalletProvider with ChangeNotifier {
   /// Private helper to fetch UTXOs and calculate balances, reducing code duplication
   Future<Map<String, dynamic>> _fetchAndPopulateWalletBalances(String address) async {
     final utxos = await _walletService.getUtxos(_rpcUrl, _rpcUser, _rpcPassword, address);
-    final balance = _walletService.calculateBalance(utxos);
-    final unconfirmed = _walletService.calculateUnconfirmedBalance(utxos);
-    final hasMempoolActivity = utxos.any((u) => u['confirmations'] == 0);
-
     return {
-      'balance': balance,
-      'unconfirmedBalance': unconfirmed,
-      'isPending': hasMempoolActivity,
+      'balance': _walletService.calculateBalance(utxos),
+      'immatureBalance': _walletService.calculateImmatureBalance(utxos),
+      'unconfirmedBalance': _walletService.calculateUnconfirmedBalance(utxos),
+      'isPending': utxos.any((u) => u['confirmations'] == 0),
     };
   }
 
-  Future<void> refreshBalance() async {
-
-      if (_wallet == null) return;
+  /// True when the balance is up to date. On a failure the last one is kept.
+  Future<bool> refreshBalance() async {
+      if (_wallet == null) return false;
+      if (_unknownPayments.isNotEmpty) await checkUnknownPayments();
+      if (_wallet == null) return false;
 
       final epoch = _endpointEpoch;
+      final address = _wallet!.address;
       try {
-        // If rpcRequest throws an exception due to a 404/disconnect, it jumps straight to catch
-        final utxos = await _walletService.getUtxos(
-            _rpcUrl, _rpcUser, _rpcPassword, _wallet!.address);
-        if (epoch != _endpointEpoch || _wallet == null) return;
+        final fresh = await _fetchAndPopulateWalletBalances(address);
+        if (epoch != _endpointEpoch || _wallet?.address != address) return false;
 
-        final balance = _walletService.calculateBalance(utxos);
-        final unconfirmed = _walletService.calculateUnconfirmedBalance(utxos);
-        final hasMempoolActivity = utxos.any((u) => u['confirmations'] == 0);
-
+        final hasMempoolActivity = fresh['isPending'] as bool;
         if (!hasMempoolActivity) {
           _localPendingTxs.clear();
         }
 
         _wallet = _wallet!.copyWith(
-          balance: balance,
-          unconfirmedBalance: unconfirmed,
+          balanceKnown: true,
+          balance: fresh['balance'] as double,
+          immatureBalance: fresh['immatureBalance'] as double,
+          unconfirmedBalance: fresh['unconfirmedBalance'] as double,
           isPending: hasMempoolActivity || _localPendingTxs.isNotEmpty,
         );
-        
-        // Clear any previous connection errors if it successfully fetches
-        if (_message.contains('Connection lost')) _message = '';
+
+        if (_message.startsWith('⚠️ Could not refresh')) _message = '';
         notifyListeners();
 
         // Refresh transaction history in background
         fetchTransactions();
-      } catch (_) {
-        if (epoch != _endpointEpoch) return;
-        // 💡 Update message state so the dashboard can show a 'Connection Lost / Working Offline' banner
-        _message = '⚠️ Connection lost. Displaying cached balances.';
+        return true;
+      } catch (e) {
+        if (epoch != _endpointEpoch || _wallet?.address != address) return false;
+        _message = _wallet!.balanceKnown
+            ? '⚠️ Could not refresh, showing the last known balance. ${friendlyError(e)}'
+            : '⚠️ Could not refresh, balance unavailable. ${friendlyError(e)}';
         notifyListeners();
+        return false;
       }
+  }
+
+  /// An unknown payment is a warning, not a failure.
+  static String _failure(String text) =>
+      '${text.contains(WalletService.statusUnknownMessage) ? '⚠️' : '❌'} $text';
+
+  Future<void> _loadUnknownPayments() async {
+    final address = _wallet?.address;
+    if (address == null) return;
+    final list = await _payments.forAddress(address);
+    if (_wallet?.address != address) return;
+    _unknownPayments = list;
+    _paymentTimer?.cancel();
+    if (list.isNotEmpty) {
+      _paymentTimer = Timer(const Duration(seconds: 20), checkUnknownPayments);
+    }
+    notifyListeners();
+  }
+
+  /// Asks the network about payments with an unknown status.
+  Future<void> checkUnknownPayments() => _settlePayments((checker, p) => checker.check(p));
+
+  /// Sends the same signed payments again; they can never pay twice.
+  Future<void> resendUnknownPayments() => _settlePayments((checker, p) => checker.resend(p));
+
+  Future<void> _settlePayments(
+      Future<PaymentResult> Function(PaymentChecker, PendingPayment) step) async {
+    if (_wallet == null || _isCheckingPayments || _isSending) return;
+    final address = _wallet!.address;
+    _isCheckingPayments = true;
+    notifyListeners();
+    var settled = false;
+    try {
+      final checker =
+          _walletService.paymentChecker(_rpcUrl, _rpcUser, _rpcPassword, _payments);
+      for (final p in await _payments.forAddress(address)) {
+        final result = await step(checker, p);
+        if (_wallet?.address != address) return;
+        if (result.status == PaymentStatus.accepted) {
+          settled = true;
+          _localPendingTxs.add(p.txid);
+          _message = '✅ Your payment went through. TXID: ${p.txid}';
+        } else if (result.status == PaymentStatus.cannotConfirm) {
+          settled = true;
+          _message = '❌ Your payment was not made: its coins were used by another payment. '
+              'You can send again.';
+        }
+      }
+    } catch (_) {
+      // Still unknown; the timer tries again.
+    } finally {
+      _isCheckingPayments = false;
+      await _loadUnknownPayments();
+      notifyListeners();
+    }
+    if (settled) unawaited(refreshBalance());
+  }
+
+  @override
+  void dispose() {
+    _paymentTimer?.cancel();
+    super.dispose();
   }
 
     /// Fetch first page of transactions for the current wallet address.
@@ -592,6 +662,34 @@ class WalletProvider with ChangeNotifier {
         };
       }
 
+      if (_unknownPayments.isNotEmpty) {
+        return {'success': false, 'blocked': true, 'message': WalletService.statusUnknownMessage};
+      }
+      if (_isSending) {
+        return {'success': false, 'message': 'Transaction already in progress. Please wait.'};
+      }
+      _isSending = true;
+      try {
+        return await _send(
+          toAddress,
+          amount,
+          manualFeeRateCoinPerKb: manualFeeRateCoinPerKb,
+          preferBatchSend: preferBatchSend,
+          message: message,
+        );
+      } finally {
+        _isSending = false;
+        await _loadUnknownPayments();
+      }
+    }
+
+    Future<Map<String, dynamic>> _send(
+      String toAddress,
+      double amount, {
+      double? manualFeeRateCoinPerKb,
+      bool preferBatchSend = true,
+      String? message,
+    }) async {
       _isLoading = true;
       _message = '⏳ Sending transaction...';
       notifyListeners();
@@ -600,9 +698,7 @@ class WalletProvider with ChangeNotifier {
         final hasExplicitSelection = _selectedUtxoKeys.isNotEmpty;
         final confirmedUtxos = hasExplicitSelection
             ? selectedUtxoList
-                .where((u) =>
-                    u['txid'] != 'pending_marker' &&
-                    ((u['confirmations'] as int?) ?? 0) > 0)
+                .where(WalletService.isSpendable)
                 .toList()
             : (await _walletService.getUtxos(
                 _rpcUrl,
@@ -610,9 +706,7 @@ class WalletProvider with ChangeNotifier {
                 _rpcPassword,
                 _wallet!.address,
               ))
-                .where((u) =>
-                    u['txid'] != 'pending_marker' &&
-                    ((u['confirmations'] as int?) ?? 0) > 0)
+                .where(WalletService.isSpendable)
                 .toList();
 
         final confirmedTotal = confirmedUtxos.fold<double>(
@@ -654,12 +748,17 @@ class WalletProvider with ChangeNotifier {
             return batchResult;
           }
 
-          _message = '❌ ${batchResult['message']}';
+          _message = _failure('${batchResult['message']}');
           notifyListeners();
           return batchResult;
         }
-      } catch (_) {
-        // Fall through to regular single-transaction path if preflight cannot complete.
+      } catch (e) {
+        // Never go on to a single payment from here: part of a batch may be out.
+        final text = friendlyError(e);
+        _isLoading = false;
+        _message = _failure(text);
+        notifyListeners();
+        return {'success': false, 'message': text};
       }
 
       Map<String, dynamic> result;
@@ -675,10 +774,11 @@ class WalletProvider with ChangeNotifier {
           manualFeeRateCoinPerKb: manualFeeRateCoinPerKb,
           preSelectedUtxos: _selectedUtxoKeys.isNotEmpty ? selectedUtxoList : null,
           message: message,
+          payments: _payments,
         );
       } catch (e) {
         _isLoading = false;
-        _message = '❌ Send failed: ${e.toString().replaceAll('Exception: ', '')}';
+        _message = '❌ ${friendlyError(e)}';
         notifyListeners();
         return {
           'success': false,
@@ -701,7 +801,7 @@ class WalletProvider with ChangeNotifier {
         });
         return result;
       } else {
-        _message = '❌ ${result['message']}';
+        _message = _failure('${result['message']}');
         notifyListeners();
         return result;
       }
@@ -722,9 +822,7 @@ class WalletProvider with ChangeNotifier {
       final hasExplicitSelection = _selectedUtxoKeys.isNotEmpty;
       final confirmedUtxos = hasExplicitSelection
           ? selectedUtxoList
-              .where((u) =>
-                  u['txid'] != 'pending_marker' &&
-                  ((u['confirmations'] as int?) ?? 0) > 0)
+              .where(WalletService.isSpendable)
               .toList()
           : (await _walletService.getUtxos(
               _rpcUrl,
@@ -732,9 +830,7 @@ class WalletProvider with ChangeNotifier {
               _rpcPassword,
               _wallet!.address,
             ))
-              .where((u) =>
-                  u['txid'] != 'pending_marker' &&
-                  ((u['confirmations'] as int?) ?? 0) > 0)
+              .where(WalletService.isSpendable)
               .toList();
 
       if (confirmedUtxos.isEmpty) {
@@ -884,17 +980,24 @@ class WalletProvider with ChangeNotifier {
         _message = '⏳ Broadcasting batch ${i + 1}/${chunks.length}...';
         notifyListeners();
 
-        final result = await _walletService.sendTransaction(
-          _rpcUrl,
-          _rpcUser,
-          _rpcPassword,
-          _wallet!.privateKey,
-          _wallet!.address,
-          toAddress,
-          chunkAmount,
-          manualFeeRateCoinPerKb: manualFeeRateCoinPerKb,
-          preSelectedUtxos: chunk,
-        );
+        Map<String, dynamic> result;
+        try {
+          result = await _walletService.sendTransaction(
+            _rpcUrl,
+            _rpcUser,
+            _rpcPassword,
+            _wallet!.privateKey,
+            _wallet!.address,
+            toAddress,
+            chunkAmount,
+            manualFeeRateCoinPerKb: manualFeeRateCoinPerKb,
+            preSelectedUtxos: chunk,
+            payments: _payments,
+          );
+        } catch (e) {
+          // Before the broadcast, so this batch did not go out.
+          result = {'success': false, 'message': friendlyError(e)};
+        }
 
         if (result['success'] != true) {
           final baseMessage = (result['message'] as String?) ??
@@ -907,8 +1010,12 @@ class WalletProvider with ChangeNotifier {
             'totalBatches': chunks.length,
             'requiresManualFee': result['requiresManualFee'] == true,
             'feeEstimationFailed': result['feeEstimationFailed'] == true,
-            'message': 'Batch ${i + 1}/${chunks.length} failed after '
-                '${txids.length} successful batch(es). $baseMessage',
+            'statusUnknown': result['statusUnknown'] == true,
+            'message': result['statusUnknown'] == true
+                ? 'Batch ${i + 1} of ${chunks.length}: $baseMessage '
+                    '${txids.length} sent before it, ${chunks.length - i - 1} not sent.'
+                : 'Batch ${i + 1}/${chunks.length} failed after '
+                    '${txids.length} successful batch(es). $baseMessage',
           };
         }
 
@@ -950,7 +1057,7 @@ class WalletProvider with ChangeNotifier {
         );
         if (epoch != _endpointEpoch) return;
         _availableUtxos = all
-            .where((u) => u['txid'] != 'pending_marker' && (u['confirmations'] as int) > 0)
+            .where(WalletService.isSpendable)
             .toList();
         _availableUtxos.sort((a, b) =>
             (b['amount'] as num).toDouble().compareTo((a['amount'] as num).toDouble()));
@@ -1025,6 +1132,8 @@ class WalletProvider with ChangeNotifier {
     /// screen's back arrow), leaving a remembered wallet behind its password.
     void logout({bool forgetRemembered = true}) {
       _wallet = null;
+      _unknownPayments = [];
+      _paymentTimer?.cancel();
       _isLoading = false;
       _message = '';
       _localPendingTxs.clear();
@@ -1054,7 +1163,7 @@ class WalletProvider with ChangeNotifier {
 
       // 1. Validate the RPC Connection first
       if (!await _isRpcAvailable()) {
-        _message = '❌ RPC Connection unavailable. Check your network.';
+        _message = '❌ Could not reach the server. Check your internet connection and try again.';
         _rpcUnavailable = true;
         _isLoading = false;
         notifyListeners();
@@ -1074,20 +1183,31 @@ class WalletProvider with ChangeNotifier {
 
       try {
         // 2. Fetch network balances using the shared helper
-        final walletBalances = await _fetchAndPopulateWalletBalances(address);
+        // The wallet still opens when this fails: balance "unavailable", never 0.
+        Map<String, dynamic>? walletBalances;
+        String? balanceError;
+        try {
+          walletBalances = await _fetchAndPopulateWalletBalances(address);
+        } catch (e) {
+          balanceError =
+              '⚠️ Could not refresh, balance unavailable. ${friendlyError(e)}';
+        }
 
         _wallet = WalletModel(
           address: address,
           privateKey: wif,
           mnemonic: mnemonic,
           type: WalletType.seed,
-          balance: walletBalances['balance'],
-          unconfirmedBalance: walletBalances['unconfirmedBalance'],
-          isPending: walletBalances['isPending'],
+          balanceKnown: walletBalances != null,
+          balance: walletBalances?['balance'] ?? 0.0,
+          immatureBalance: walletBalances?['immatureBalance'] ?? 0.0,
+          unconfirmedBalance: walletBalances?['unconfirmedBalance'] ?? 0.0,
+          isPending: walletBalances?['isPending'] ?? false,
         );
 
         _isLoading = false;
-        _message = showLoadedMessage ? '✅ Wallet loaded successfully!' : '';
+        _message = balanceError ??
+            (showLoadedMessage ? '✅ Wallet loaded successfully!' : '');
         if (persistSession) {
           _startFreshSession();
         }
@@ -1101,12 +1221,13 @@ class WalletProvider with ChangeNotifier {
           });
         }
 
+        await _loadUnknownPayments();
         // Load transaction history in background
         fetchTransactions();
 
         return true;
       } catch (e) {
-        _message = '❌ Failed to fetch wallet data: ${e.toString().replaceAll('Exception: ', '')}';
+        _message = '❌ ${friendlyError(e)}';
         _isLoading = false;
         notifyListeners();
         return false;
@@ -1128,7 +1249,7 @@ class WalletProvider with ChangeNotifier {
 
       // 1. Validate the RPC Connection first
       if (!await _isRpcAvailable()) {
-        _message = '❌ RPC Connection unavailable. Check your network.';
+        _message = '❌ Could not reach the server. Check your internet connection and try again.';
         _rpcUnavailable = true;
         _isLoading = false;
         notifyListeners();
@@ -1145,19 +1266,30 @@ class WalletProvider with ChangeNotifier {
         }
 
         // 2. Fetch network balances using the shared helper
-        final walletBalances = await _fetchAndPopulateWalletBalances(address);
+        // The wallet still opens when this fails: balance "unavailable", never 0.
+        Map<String, dynamic>? walletBalances;
+        String? balanceError;
+        try {
+          walletBalances = await _fetchAndPopulateWalletBalances(address);
+        } catch (e) {
+          balanceError =
+              '⚠️ Could not refresh, balance unavailable. ${friendlyError(e)}';
+        }
 
         _wallet = WalletModel(
           address: address,
           privateKey: wif,
           type: WalletType.wif,
-          balance: walletBalances['balance'],
-          unconfirmedBalance: walletBalances['unconfirmedBalance'],
-          isPending: walletBalances['isPending'],
+          balanceKnown: walletBalances != null,
+          balance: walletBalances?['balance'] ?? 0.0,
+          immatureBalance: walletBalances?['immatureBalance'] ?? 0.0,
+          unconfirmedBalance: walletBalances?['unconfirmedBalance'] ?? 0.0,
+          isPending: walletBalances?['isPending'] ?? false,
         );
 
         _isLoading = false;
-        _message = showLoadedMessage ? '✅ Wallet loaded successfully!' : '';
+        _message = balanceError ??
+            (showLoadedMessage ? '✅ Wallet loaded successfully!' : '');
         if (persistSession) {
           _startFreshSession();
         }
@@ -1171,12 +1303,13 @@ class WalletProvider with ChangeNotifier {
           });
         }
 
+        await _loadUnknownPayments();
         // Load transaction history in background
         fetchTransactions();
 
         return true;
       } catch (e) {
-        _message = '❌ ${e.toString().replaceAll('Exception: ', '')}';
+        _message = '❌ ${friendlyError(e)}';
         _isLoading = false;
         notifyListeners();
         return false;
@@ -1194,9 +1327,7 @@ class WalletProvider with ChangeNotifier {
       );
 
       return allUtxos
-          .where((u) =>
-              u['txid'] != 'pending_marker' &&
-              ((u['confirmations'] as int?) ?? 0) > 0)
+          .where(WalletService.isSpendable)
           .toList();
     }
 
@@ -1301,11 +1432,26 @@ class WalletProvider with ChangeNotifier {
       final oldWif = _wallet!.privateKey;
       final oldAddress = _wallet!.address;
 
-      await refreshBalance();
+      final balanceFresh = await refreshBalance();
       final latestWallet = _wallet;
       if (latestWallet == null) {
         _isLoading = false;
         _message = '❌ Migration failed: wallet state unavailable.';
+        notifyListeners();
+        return false;
+      }
+
+      final String? blocked = _unknownPayments.isNotEmpty
+          ? 'a payment with an unknown status has to be settled first.'
+          : !balanceFresh || !latestWallet.balanceKnown
+              ? 'your balance could not be checked. Please try again in a moment.'
+              : latestWallet.immatureBalance > 0
+                  ? 'you have ${latestWallet.immatureBalance.toStringAsFixed(8)} S256 in mining '
+                      'rewards that cannot be moved yet. Try again when they are spendable.'
+                  : null;
+      if (blocked != null) {
+        _isLoading = false;
+        _message = '❌ Migration blocked: $blocked';
         notifyListeners();
         return false;
       }
@@ -1322,7 +1468,14 @@ class WalletProvider with ChangeNotifier {
       List<Map<String, dynamic>> migrationUtxos = const [];
 
       if (currentBalance > 0.00001 && !skipSweep) {
-        migrationUtxos = await _getConfirmedMigrationUtxos(oldAddress);
+        try {
+          migrationUtxos = await _getConfirmedMigrationUtxos(oldAddress);
+        } catch (e) {
+          _isLoading = false;
+          _message = '❌ Migration blocked: ${friendlyError(e)}';
+          notifyListeners();
+          return false;
+        }
         final migrationGateReason = await _validateMigrationSweepGate(
           migrationUtxos,
           currentBalance,
@@ -1394,7 +1547,10 @@ class WalletProvider with ChangeNotifier {
             return true;
           }
 
-          if (batchTxids.isNotEmpty) {
+          // Also with a status unknown: the coins may be in the new wallet, so
+          // its seed must be kept and shown.
+          final batchUnknown = batchResult['statusUnknown'] == true;
+          if (batchTxids.isNotEmpty || batchUnknown) {
             _wallet = WalletModel(
               address: newAddress,
               privateKey: newWif,
@@ -1409,6 +1565,7 @@ class WalletProvider with ChangeNotifier {
                 'Some funds were already moved to the new wallet. Back up the new seed now.';
             notifyListeners();
             _persistCurrentSession();
+            await _loadUnknownPayments();
             refreshBalance();
             return true;
           }
@@ -1447,16 +1604,41 @@ class WalletProvider with ChangeNotifier {
           final migrationFeeRate =
               (migrationFeeResolution['feeRate'] as num).toDouble();
 
-          final result = await _walletService.sendTransaction(
-            _rpcUrl,
-            _rpcUser,
-            _rpcPassword,
-            oldWif,
-            oldAddress,
-            newAddress,
-            currentBalance,
-            manualFeeRateCoinPerKb: migrationFeeRate,
-          );
+          Map<String, dynamic> result;
+          try {
+            result = await _walletService.sendTransaction(
+              _rpcUrl,
+              _rpcUser,
+              _rpcPassword,
+              oldWif,
+              oldAddress,
+              newAddress,
+              currentBalance,
+              manualFeeRateCoinPerKb: migrationFeeRate,
+              payments: _payments,
+              alsoShowFor: [newAddress],
+            );
+          } catch (e) {
+            result = {'success': false, 'message': friendlyError(e)};
+          }
+
+          if (result['statusUnknown'] == true) {
+            // The coins may be in the new wallet already: switch to it and
+            // have its seed backed up. The payment is checked from there.
+            _wallet = WalletModel(
+              address: newAddress,
+              privateKey: newWif,
+              mnemonic: mnemonic,
+              type: WalletType.seed,
+            );
+            _isLoading = false;
+            _message = '⚠️ The transfer to the new wallet is not confirmed yet. '
+                'Back up the new seed now, and keep your old private key until the coins arrive.';
+            notifyListeners();
+            _persistCurrentSession();
+            await _loadUnknownPayments();
+            return true;
+          }
 
           if (!result['success']) {
             _isLoading = false;
@@ -1543,21 +1725,29 @@ class WalletProvider with ChangeNotifier {
         _message = '⏳ Migrating batch ${i + 1}/${chunks.length}...';
         notifyListeners();
 
-        final result = await _walletService.sendTransaction(
-          _rpcUrl,
-          _rpcUser,
-          _rpcPassword,
-          sourceWif,
-          sourceAddress,
-          destinationAddress,
-          chunkAmount,
-          manualFeeRateCoinPerKb: migrationFeeRate,
-          preSelectedUtxos: chunk,
-        );
+        Map<String, dynamic> result;
+        try {
+          result = await _walletService.sendTransaction(
+            _rpcUrl,
+            _rpcUser,
+            _rpcPassword,
+            sourceWif,
+            sourceAddress,
+            destinationAddress,
+            chunkAmount,
+            manualFeeRateCoinPerKb: migrationFeeRate,
+            preSelectedUtxos: chunk,
+            payments: _payments,
+            alsoShowFor: [destinationAddress],
+          );
+        } catch (e) {
+          result = {'success': false, 'message': friendlyError(e)};
+        }
 
         if (result['success'] != true) {
           return {
             'success': false,
+            'statusUnknown': result['statusUnknown'] == true,
             'batchTxids': txids,
             'completedBatches': txids.length,
             'totalBatches': chunks.length,

@@ -5,8 +5,18 @@ import 'package:hex/hex.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
+import 'package:s256_web_wallet/services/pending_payment.dart';
 import 'package:s256_web_wallet/services/s256_signer.dart';
 import 'package:s256_web_wallet/services/wallet_service.dart';
+
+import 'helpers/fake_node.dart';
+
+class _NoStore implements PendingPaymentStore {
+  @override
+  Future<String?> read() async => null;
+  @override
+  Future<bool> write(String json) async => false;
+}
 
 // A send from a wallet with many UTXOs used to look up every UTXO's
 // scriptPubKey with its own gettxout call, although scantxoutset had already
@@ -44,7 +54,8 @@ void main() {
         'gettxout' => {
             'scriptPubKey': {'hex': ownScript},
           },
-        'sendrawtransaction' => 'ab' * 32,
+        'sendrawtransaction' =>
+          FakeNode.decode(((jsonDecode(req.body) as Map)['params'] as List)[0] as String).txid,
         _ => null,
       };
       return http.Response(jsonEncode({'result': result, 'error': null, 'id': 1}), 200);
@@ -77,6 +88,7 @@ void main() {
         'http://127.0.0.1/ok', '', '',
         wallet['privateKey']!, address, address, 0.5,
         manualFeeRateCoinPerKb: 0.0001,
+        payments: PendingPayments(_NoStore(), allowMemoryOnly: true),
       );
     });
     expect(result['success'], isTrue, reason: '$result');
@@ -95,6 +107,7 @@ void main() {
         'http://127.0.0.1/ok', '', '',
         wallet['privateKey']!, address, address, 1.5,
         manualFeeRateCoinPerKb: 0.0001,
+        payments: PendingPayments(_NoStore(), allowMemoryOnly: true),
         preSelectedUtxos: picked,
       );
     });
@@ -113,6 +126,7 @@ void main() {
         'http://127.0.0.1/ok', '', '',
         wallet['privateKey']!, address, address, 1.5,
         manualFeeRateCoinPerKb: 0.0001,
+        payments: PendingPayments(_NoStore(), allowMemoryOnly: true),
         preSelectedUtxos: picked,
       );
     });

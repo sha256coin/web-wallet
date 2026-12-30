@@ -9,10 +9,19 @@ import 'package:bech32/bech32.dart';
 import 'package:base_x/base_x.dart';
 import 'package:bip39/bip39.dart' as bip39;
 import 'package:hex/hex.dart';
+import 'pending_payment.dart';
 import '../services/s256_signer.dart';
+import 'rpc_errors.dart';
 import '../services/fee_guard.dart';
 
 class WalletService {
+  /// Mining rewards can be spent from this many confirmations, the same
+  /// moment as in the S256 Core wallet.
+  static const int coinbaseSpendableAt = 201;
+
+  // Longer than the server's own limits, so that its answer comes first.
+  static const Duration _rpcTimeout = Duration(seconds: 65);
+
   final BaseXCodec base58 = BaseXCodec('123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz');
 
   static const String addressPrefix = 's2';
@@ -178,31 +187,26 @@ class WalletService {
       'params': params ?? [],
     });
 
-    try {
-      final response = await http.post(
-        Uri.parse(rpcUrl),
-        headers: headers,
-        body: body,
-      );
+    final response = await http
+        .post(Uri.parse(rpcUrl), headers: headers, body: body)
+        .timeout(_rpcTimeout);
 
-      // 🛑 CRITICAL GATE: If it's a 404, 500, or HTML error page, do not parse it.
-      if (response.statusCode != 200) {
-        throw Exception('Server returned HTTP status code: ${response.statusCode}');
-      }
-
-      final dynamic decoded = jsonDecode(response.body);
-      
-      // Safety check to ensure the decoded object is a proper JSON-RPC response map
-      if (decoded is Map<String, dynamic>) {
-        return decoded;
-      }
-      
-      throw Exception('Invalid RPC response format received');
-    } catch (e) {
-      // 🚨 CRITICAL: Do NOT return null. Rethrow the error so that upper layers
-      // (like _isRpcAvailable or try-catch blocks) know the connection is dead!
-      rethrow;
+    if (response.statusCode != 200) {
+      // A node without the proxy reports its own errors with an HTTP error
+      // status and a JSON body.
+      try {
+        final decoded = jsonDecode(response.body);
+        if (decoded is Map<String, dynamic> && decoded['error'] is Map) return decoded;
+      } on FormatException catch (_) {}
+      throw RpcHttpException(response.statusCode);
     }
+
+    final dynamic decoded = jsonDecode(response.body);
+    if (decoded is Map<String, dynamic>) {
+      return decoded;
+    }
+
+    throw const RpcReplyException('not a JSON object');
   }
 
   // Get UTXOs for address
@@ -212,76 +216,64 @@ class WalletService {
     String rpcPassword,
     String address,
   ) async {
-    // 1. Get confirmed UTXOs from the chain
-    final result = await rpcRequest(rpcUrl, rpcUser, rpcPassword, 'scantxoutset', [
+    // 1. Get confirmed UTXOs from the chain. Anything but a complete scan
+    // throws: "could not look" must never be read as "no coins".
+    final scan = rpcResult(await rpcRequest(rpcUrl, rpcUser, rpcPassword, 'scantxoutset', [
       'start',
-      [{'desc': 'addr($address)'}]
-    ]);
-
-    // Fetch current block height
-    int currentHeight = 0;
-    final blockCountResult = await rpcRequest(rpcUrl, rpcUser, rpcPassword, 'getblockcount');
-    if (blockCountResult != null && blockCountResult['result'] != null) {
-      currentHeight = (blockCountResult['result'] as num).toInt();
+      [
+        {'desc': 'addr($address)'}
+      ]
+    ]));
+    if (scan is! Map || scan['success'] != true || scan['unspents'] is! List) {
+      throw const RpcReplyException('incomplete scan');
     }
 
+    // The height the scan was made at; older nodes leave it out.
+    final height = scan['height'] ??
+        rpcResult(await rpcRequest(rpcUrl, rpcUser, rpcPassword, 'getblockcount'));
+    final int currentHeight = (height as num).toInt();
+
+    // scantxoutset already returns each output's scriptPubKey. Keeping it
+    // saves sendTransaction one gettxout round trip per UTXO, which made a
+    // send from a wallet with hundreds of UTXOs take tens of seconds. Only
+    // the address's own script is accepted: addr(<address>) can't match
+    // any other, so anything else from the server is dropped and looked up.
+    String? ownScript;
+    try {
+      ownScript = HEX.encode(S256Signer.scriptFromAddress(address));
+    } catch (_) {}
     final List<Map<String, dynamic>> confirmedUtxos = [];
-    if (result != null && result['result'] != null) {
-      // scantxoutset already returns each output's scriptPubKey. Keeping it
-      // saves sendTransaction one gettxout round trip per UTXO, which made a
-      // send from a wallet with hundreds of UTXOs take tens of seconds. Only
-      // the address's own script is accepted: addr(<address>) can't match
-      // any other, so anything else from the server is dropped and looked up.
-      String? ownScript;
-      try {
-        ownScript = HEX.encode(S256Signer.scriptFromAddress(address));
-      } catch (_) {}
-      final unspents = result['result']['unspents'] as List<dynamic>? ?? [];
-      for (var u in unspents) {
-        final int utxoHeight = (u['height'] as num).toInt();
-        final int conf = currentHeight > 0 && utxoHeight > 0
-            ? currentHeight - utxoHeight + 1
-            : 1;
-        final script = u['scriptPubKey'];
-        confirmedUtxos.add({
-          'txid': u['txid'],
-          'vout': u['vout'],
-          'amount': (u['amount'] is num) ? (u['amount'] as num).toDouble() : double.tryParse(u['amount'].toString()) ?? 0.0,
-          'height': utxoHeight,
-          'confirmations': conf,
-          if (script is String && ownScript != null && script.toLowerCase() == ownScript)
-            'scriptPubKey': ownScript,
-        });
-      }
+    for (final u in scan['unspents'] as List) {
+      final int utxoHeight = (u['height'] as num).toInt();
+      final int conf = utxoHeight > 0 && currentHeight >= utxoHeight
+          ? currentHeight - utxoHeight + 1
+          : 1;
+      final script = u['scriptPubKey'];
+      final amount = u['amount'];
+      confirmedUtxos.add({
+        'txid': u['txid'] as String,
+        'vout': (u['vout'] as num).toInt(),
+        'amount': amount is num ? amount.toDouble() : double.parse(amount as String),
+        'height': utxoHeight,
+        'confirmations': conf,
+        if (u['coinbase'] == true) 'coinbase': true,
+        if (script is String && ownScript != null && script.toLowerCase() == ownScript)
+          'scriptPubKey': ownScript,
+      });
     }
 
-    // 2. Get mempool txids (try RPC first, fallback to Explorer API)
+    // 2. Get the mempool. Without it a coin that was just spent would look
+    // spendable, so a failure here fails the whole refresh too.
     final List<Map<String, dynamic>> decodedMempool = [];
-    bool rpcMempoolSucceeded = false;
-    final mempoolResult = await rpcRequest(rpcUrl, rpcUser, rpcPassword, 'getrawmempool', [false]);
-    
-    if (mempoolResult != null && mempoolResult['result'] != null) {
-      rpcMempoolSucceeded = true;
-      final List<dynamic> txids = mempoolResult['result'] as List<dynamic>;
-      for (var txid in txids) {
-        final rawTx = await rpcRequest(rpcUrl, rpcUser, rpcPassword, 'getrawtransaction', [txid, true]);
-        if (rawTx != null && rawTx['result'] != null) {
-          decodedMempool.add(rawTx['result'] as Map<String, dynamic>);
-        }
-      }
-    }
-
-    // Fallback: ONLY if RPC failed (not if mempool was just empty)
-    if (!rpcMempoolSucceeded) {
-      try {
-        final explorerResponse = await http.get(Uri.parse('https://sha256coin.eu/api/mempool'));
-        if (explorerResponse.statusCode == 200) {
-          final List<dynamic> explorerTxs = jsonDecode(explorerResponse.body)['transactions'];
-          for (var tx in explorerTxs) {
-            decodedMempool.add(tx as Map<String, dynamic>);
-          }
-        }
-      } catch (_) {}
+    final txids = rpcResult(
+        await rpcRequest(rpcUrl, rpcUser, rpcPassword, 'getrawmempool', [false])) as List;
+    for (final txid in txids) {
+      final rawTx = await rpcRequest(
+          rpcUrl, rpcUser, rpcPassword, 'getrawtransaction', [txid, true]);
+      final error = rawTx?['error'];
+      // -5: it left the mempool since the list was read
+      if (error is Map && error['code'] == -5) continue;
+      decodedMempool.add(rpcResult(rawTx) as Map<String, dynamic>);
     }
 
     final List<Map<String, dynamic>> finalUtxos = [];
@@ -541,6 +533,8 @@ class WalletService {
     double? manualFeeRateCoinPerKb,
     List<Map<String, dynamic>>? preSelectedUtxos,
     String? message,
+    required PendingPayments payments,
+    List<String> alsoShowFor = const [],
   }) async {
     int toSats(num coins) => (coins.toDouble() * 1e8).round();
     double toCoins(int sats) => sats / 1e8;
@@ -570,19 +564,29 @@ class WalletService {
     final int opReturnOutputSize =
         opReturnScript == null ? 0 : 8 + 1 + opReturnScript.length;
 
+    // An earlier payment with an unknown status may still go through: a new
+    // one could pay twice.
+    if ((await payments.forAddress(fromAddress)).isNotEmpty) {
+      return {'success': false, 'blocked': true, 'message': statusUnknownMessage};
+    }
+
     // ── 1. Get UTXOs ────────────────────────────────────────────────────────
     final allUtxos = await getUtxos(rpcUrl, rpcUser, rpcPassword, fromAddress);
     final utxos = (preSelectedUtxos != null && preSelectedUtxos.isNotEmpty)
         ? preSelectedUtxos
-        : allUtxos
-            .where((u) =>
-                u['txid'] != 'pending_marker' &&
-                (u['confirmations'] as int) > 0)
-            .toList();
+        : allUtxos.where(isSpendable).toList();
 
     if (utxos.isEmpty) {
       final hasPending = allUtxos.any((u) =>
           u['txid'] != 'pending_marker' && (u['confirmations'] as int) == 0);
+      final immature = calculateImmatureBalance(allUtxos);
+      if (!hasPending && immature > 0) {
+        return {
+          'success': false,
+          'message': 'Your mining rewards (${immature.toStringAsFixed(8)} S256) can be spent '
+              'from $coinbaseSpendableAt confirmations.',
+        };
+      }
       return {
         'success': false,
         'message': hasPending
@@ -650,7 +654,6 @@ class WalletService {
     }
 
     final double feeRate = (feeResolution['feeRate'] as num).toDouble();
-    final bool feeEstablished = feeRate > 0;
 
     // ── 4. UTXO selection + sizing loop ─────────────────────────────────────
     final selectedUtxos = <Map<String, dynamic>>[];
@@ -779,30 +782,20 @@ class WalletService {
         return {'success': false, 'message': 'Signing failed: $e'};
       }
 
-      // ── Broadcast ───────────────────────────────────────────────────────
-      final sendResult = await rpcRequest(
-        rpcUrl, rpcUser, rpcPassword,
-        'sendrawtransaction',
-        [signedHex], // Clean array input parameters
+      // ── Store, then broadcast ──────────────────────────────────────────
+      final payment = PendingPayment(
+        txid: S256Signer.transactionId(inputs: inputs, outputs: outputs),
+        rawTx: signedHex,
+        owners: [fromAddress, ...alsoShowFor],
+        toAddress: toAddress,
+        amountSats: isSweep ? inputSumSats - actualFeeSats : requestedAmountSats,
+        feeSats: actualFeeSats,
+        changeSats: isSweep ? 0 : inputSumSats - requestedAmountSats - actualFeeSats,
+        inputs: [for (final i in inputs) '${i.txid}:${i.vout}'],
+        createdAt: DateTime.now(),
       );
-
-      if (sendResult?['result'] != null) {
-        return {
-          'success': true,
-          'txid': sendResult!['result'],
-          'fee': toCoins(actualFeeSats),
-        };
-      }
-
-      final errMsg = sendResult?['error']?['message'] as String? ?? 'Unknown error';
-      if (feeEstablished &&
-          (errMsg.contains('insufficient fee') || errMsg.contains('rejecting replacement'))) {
-        return {
-          'success': false,
-          'message': 'You have a pending transaction. Please wait approximately 20 minutes before sending another.',
-        };
-      }
-      return {'success': false, 'message': errMsg};
+      return _storeAndBroadcast(
+          paymentChecker(rpcUrl, rpcUser, rpcPassword, payments), payments, payment);
     }
 
     return {
@@ -881,20 +874,87 @@ class WalletService {
     };
   }
 
-  // Calculate balance from UTXOs
-  double calculateBalance(List<Map<String, dynamic>> utxos) {
-    return utxos
-        .where((u) =>
-            u['txid'] != 'pending_marker' &&
-            (u['confirmations'] as int) > 0)  // ← only confirmed
-        .fold(0.0, (sum, u) => sum + (u['amount'] as double));
+  /// A confirmed coin the network accepts as an input right now.
+  static bool isSpendable(Map<String, dynamic> utxo) =>
+      _isConfirmed(utxo) && !_isImmature(utxo);
+
+  static bool _isConfirmed(Map<String, dynamic> utxo) =>
+      utxo['txid'] != 'pending_marker' && ((utxo['confirmations'] as int?) ?? 0) > 0;
+
+  static bool _isImmature(Map<String, dynamic> utxo) =>
+      utxo['coinbase'] == true &&
+      ((utxo['confirmations'] as int?) ?? 0) < coinbaseSpendableAt;
+
+  static double _sum(Iterable<Map<String, dynamic>> utxos) =>
+      utxos.fold(0.0, (sum, u) => sum + (u['amount'] as num).toDouble());
+
+  /// Spendable balance.
+  double calculateBalance(List<Map<String, dynamic>> utxos) => _sum(utxos.where(isSpendable));
+
+  /// Mining rewards that are not spendable yet.
+  double calculateImmatureBalance(List<Map<String, dynamic>> utxos) =>
+      _sum(utxos.where((u) => _isConfirmed(u) && _isImmature(u)));
+
+  double calculateUnconfirmedBalance(List<Map<String, dynamic>> utxos) => _sum(utxos.where(
+      (u) => u['txid'] != 'pending_marker' && (u['confirmations'] as int) == 0));
+
+  /// Broadcasts payments and finds out what became of them.
+  PaymentChecker paymentChecker(
+          String rpcUrl, String rpcUser, String rpcPassword, PendingPayments payments) =>
+      PaymentChecker(
+          (method, params) => rpcRequest(rpcUrl, rpcUser, rpcPassword, method, params), payments);
+
+  /// Keeps the signed payment on this device, broadcasts it, and reports the
+  /// outcome in the shape the screens use.
+  Future<Map<String, dynamic>> _storeAndBroadcast(
+    PaymentChecker checker,
+    PendingPayments payments,
+    PendingPayment payment,
+  ) async {
+    bool stored;
+    try {
+      stored = await payments.add(payment);
+    } catch (_) {
+      stored = false;
+    }
+    if (!stored) {
+      return {
+        'success': false,
+        'message': 'Nothing was sent: the payment could not be saved on this device first. '
+            'Free some storage and try again.',
+      };
+    }
+    final result = await checker.send(payment);
+    switch (result.status) {
+      case PaymentStatus.accepted:
+        return {
+          'success': true,
+          'txid': payment.txid,
+          'fee': payment.fee,
+          'change': payment.change,
+        };
+      case PaymentStatus.unknown:
+        return {
+          'success': false,
+          'statusUnknown': true,
+          'txid': payment.txid,
+          'message': statusUnknownMessage,
+        };
+      case PaymentStatus.rejected:
+      case PaymentStatus.cannotConfirm:
+        final reason = result.reason ?? 'Unknown error';
+        if (reason.contains('insufficient fee') || reason.contains('rejecting replacement')) {
+          return {
+            'success': false,
+            'message':
+                'You have a pending transaction. Please wait approximately 20 minutes before sending another transaction.',
+          };
+        }
+        return {'success': false, 'message': reason};
+    }
   }
 
-  double calculateUnconfirmedBalance(List<Map<String, dynamic>> utxos) {
-    return utxos
-        .where((u) =>
-            u['txid'] != 'pending_marker' &&
-            (u['confirmations'] as int) == 0)  // ← only unconfirmed
-        .fold(0.0, (sum, u) => sum + (u['amount'] as double));
-  }
+  static const String statusUnknownMessage =
+      'Status unknown: the server did not confirm your payment. It may have gone through. '
+      "Don't create a new payment, the app keeps checking this one.";
 }

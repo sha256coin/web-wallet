@@ -26,6 +26,35 @@ const HEIGHT = 5000;
 
 const sent = [];
 
+// The txid a real node answers with: the hash of the transaction without its
+// witness data (the wallet compares it with its own).
+function txidOf(hex) {
+  const raw = Buffer.from(hex, 'hex');
+  let at = 4;
+  const varInt = () => {
+    const n = raw[at++];
+    if (n < 0xfd) return n;
+    at += 2;
+    return raw.readUInt16LE(at - 2);
+  };
+  const segwit = raw[at] === 0;
+  if (segwit) at += 2;
+  const start = at;
+  for (let i = varInt(); i > 0; i--) {
+    at += 36;
+    const script = varInt();
+    at += script + 4;
+  }
+  for (let i = varInt(); i > 0; i--) {
+    at += 8;
+    const script = varInt();
+    at += script;
+  }
+  const plain = Buffer.concat([raw.subarray(0, 4), raw.subarray(start, at), raw.subarray(-4)]);
+  const once = createHash('sha256').update(plain).digest();
+  return createHash('sha256').update(once).digest().reverse().toString('hex');
+}
+
 function methodResult(mode, method, params) {
   const hostile = mode === 'hostilefee';
   switch (method) {
@@ -65,7 +94,7 @@ function methodResult(mode, method, params) {
         return { error: { code: -22, message: 'TX decode failed' } };
       }
       sent.push(params[0]);
-      return sha256(params[0]);
+      return txidOf(params[0]);
     default:
       return { error: { code: -32601, message: 'Method not found' } };
   }

@@ -7,6 +7,8 @@ import 'package:provider/provider.dart';
 import '../widgets/qr_code_view.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../providers/wallet_provider.dart';
+import '../services/wallet_service.dart';
+import '../widgets/payment_status_card.dart';
 import '../theme/s256_theme.dart';
 import '../models/wallet_model.dart';
 import '../models/transaction_model.dart';
@@ -183,6 +185,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                                 )
                               : _buildMessage(provider.message),
                         ),
+                      const PaymentStatusCard(),
                       Expanded(
                         child: TabBarView(
                           controller: _tabController,
@@ -439,7 +442,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
           const SizedBox(height: 40),
           const HudLabel('Your assets'),
           const SizedBox(height: 12),
-          _buildAssetItem('S256', 'SHA256 Coin', wallet.balance, 'assets/logo.png'),
+          if (wallet.balanceKnown) _buildAssetItem('S256', 'SHA256 Coin', wallet.balance, 'assets/logo.png'),
           // ── Transaction History ─────────────────────────────────────
           const SizedBox(height: 40),
           _buildTransactionHistory(provider),
@@ -496,7 +499,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
             textBaseline: TextBaseline.alphabetic,
             children: [
               PlatinumText(
-                wallet.totalBalance.toStringAsFixed(2),
+                wallet.balanceKnown ? wallet.totalBalance.toStringAsFixed(2) : 'Unavailable',
                 style: TextStyle(
                   fontFamily: S256Theme.display,
                   fontSize: balanceFontSize,
@@ -518,17 +521,25 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
             ],
           ),
         ),
-        if (_priceData != null) ...[
+        if (wallet.immatureBalance > 0) ...[
+          const SizedBox(height: 8),
+          Text(
+            'Includes ${wallet.immatureBalance.toStringAsFixed(2)} S256 in new mining rewards, '
+            'spendable from ${WalletService.coinbaseSpendableAt} confirmations.',
+            style: const TextStyle(color: S256Colors.textLight, fontSize: 12),
+          ),
+        ],
+        if (_priceData != null && wallet.balanceKnown) ...[
           const SizedBox(height: 8),
           Text(
             '≈ \$${(wallet.totalBalance * _priceData!.price).toStringAsFixed(2)} USD',
             style: const TextStyle(fontFamily: S256Theme.mono, color: S256Colors.accent, fontSize: 14),
           ),
         ],
-        if (wallet.hasPending) ...[
+        if (wallet.hasPending && wallet.balanceKnown) ...[
           const SizedBox(height: 10),
           Text(
-            'Confirmed: ${wallet.balance.toStringAsFixed(2)} S256',
+            'Spendable now: ${wallet.balance.toStringAsFixed(2)} S256',
             style: const TextStyle(fontFamily: S256Theme.mono, color: S256Colors.textLight, fontSize: 13),
           ),
           const SizedBox(height: 2),
@@ -576,10 +587,10 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
           Builder(builder: (_) {
             final history = BalanceHistory.fromTransactions(
               provider.transactions,
-              confirmedBalance: wallet.balance,
+              confirmedBalance: wallet.balance + wallet.immatureBalance,
               totalBalance: wallet.totalBalance,
             );
-            if (history.isEmpty) return const SizedBox(height: 20);
+            if (history.isEmpty || !wallet.balanceKnown) return const SizedBox(height: 20);
             return Padding(
               padding: const EdgeInsets.symmetric(vertical: 24),
               child: BalanceChart(history: history, height: isMobile ? 130 : 170),
@@ -1059,7 +1070,8 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
   int _migrationSeedWords = 12;
 
   void _showMigrationDialog(BuildContext context, WalletProvider provider) {
-    final isEmpty = provider.wallet!.balance <= 0.00001;
+    // An unknown balance is not an empty wallet.
+    final isEmpty = provider.wallet!.balanceKnown && provider.wallet!.totalBalance <= 0.00001;
     final dashboardContext = context;
 
     showDialog(
@@ -1955,6 +1967,9 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
       return 'Exceeds selected inputs (${provider.selectedUtxoTotal.toStringAsFixed(8)} S256)';
     }
     if (!_advancedSend && enteredAmount > (provider.wallet?.balance ?? 0)) {
+      if (provider.wallet?.balanceKnown != true) {
+        return 'Balance unavailable. Refresh the wallet first.';
+      }
       return 'Exceeds available balance';
     }
     return null;
