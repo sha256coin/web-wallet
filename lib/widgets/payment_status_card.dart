@@ -121,14 +121,14 @@ class PaymentStatusCard extends StatelessWidget {
                 ),
                 ElevatedButton(
                   onPressed: busy ? null : () => _resend(context, provider),
-                  child: Text(cancelling ? 'Send cancel again' : 'Send again'),
+                  child: Text(cancelling ? 'Resend cancel' : 'Send again'),
                 ),
               ],
             ),
             const SizedBox(height: 8),
             Text(
               cancelling
-                  ? '"Send cancel again" repeats the same cancel. It costs no second fee.'
+                  ? '"Resend cancel" repeats the same cancel. It costs no second fee.'
                   : '"Send again" repeats the same payment. It can never be paid twice.',
               style: const TextStyle(color: S256Colors.textLight, fontSize: 12),
             ),

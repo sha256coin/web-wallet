@@ -127,8 +127,10 @@ void main() {
     node.mempool[payment.txid] = payment.inputs;
     node.mine([payment.txid]);
     final later = await openTab();
-    await online(later.checkUnknownPayments);
-    // Another open tab may have seen it first: the card shows it in both.
+    // Opening the wallet checks it at once, not only after a minute.
+    for (var i = 0; i < 50 && !later.watchedPayments.single.undone; i++) {
+      await Future.delayed(const Duration(milliseconds: 100));
+    }
     final told = later.watchedPayments.single;
     expect(told.undone, isTrue);
     expect(WalletProvider.reorgText(told), contains('The original payment went through after all'));

@@ -369,8 +369,8 @@ class WalletProvider with ChangeNotifier {
 
       _isLoading = false;
       _message = '';
-      _loadUnknownPayments();
-      refreshBalance();
+      // Loaded first, so that the refresh checks them right away.
+      _loadUnknownPayments().whenComplete(refreshBalance);
       fetchTransactions();
       return true;
     } catch (_) {
