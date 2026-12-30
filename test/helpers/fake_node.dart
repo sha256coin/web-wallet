@@ -28,6 +28,7 @@ class FakeNode {
   final Map<String, Map<String, dynamic>> coins = {}; // "txid:vout" -> scan entry
   final Map<String, List<String>> mempool = {}; // txid -> inputs
   final Set<String> confirmed = {};
+  final Map<String, int> fees = {}; // txid -> sats
   bool txIndex = true;
 
   Broadcast broadcast = Broadcast.ok;
@@ -99,6 +100,7 @@ class FakeNode {
         if (mempool.containsKey(id) || (txIndex && confirmed.contains(id))) {
           return _ok({
             'txid': id,
+            if (confirmed.contains(id)) 'confirmations': 1,
             'vin': [
               for (final i in mempool[id] ?? const <String>[])
                 {'txid': i.split(':')[0], 'vout': int.parse(i.split(':')[1])},
@@ -112,7 +114,7 @@ class FakeNode {
       case 'gettxout':
         final id = params[0] as String;
         if (params[2] == true && params[1] == 0 && (mempool.containsKey(id) || confirmed.contains(id))) {
-          return _ok({'value': 1.0});
+          return _ok({'value': 1.0, 'confirmations': confirmed.contains(id) ? 1 : 0});
         }
         final coin = coins['$id:${params[1]}'];
         return _ok(coin == null ? null : {'value': coin['amount'], 'scriptPubKey': {'hex': coin['scriptPubKey']}});
@@ -123,7 +125,7 @@ class FakeNode {
       case 'getnetworkinfo':
         return _ok({'version': 310000, 'relayfee': 0.00001, 'incrementalfee': 0.00001});
       case 'getmempoolinfo':
-        return _ok({'mempoolminfee': 0.00001});
+        return _ok({'mempoolminfee': 0.00001, 'incrementalrelayfee': 0.00001});
       default:
         return _ok(null);
     }
@@ -142,9 +144,21 @@ class FakeNode {
       if (tx.inputs.any((i) => !coins.containsKey(i))) {
         return _error(-25, 'bad-txns-inputs-missingorspent');
       }
-      if (mempool.values.any((spent) => spent.any(tx.inputs.contains))) {
-        return _error(-26, 'txn-mempool-conflict');
+      // Replacement as in S256 Core 3.1 (full RBF): the fee of what it
+      // replaces, plus the relay fee for its own size.
+      final fee = tx.inputs.fold<int>(
+              0, (sum, i) => sum + ((coins[i]!['amount'] as double) * 1e8).round()) -
+          tx.outSats;
+      final size = 11 + tx.inputs.length * 68 + 31;
+      final replaced = [
+        for (final e in mempool.entries)
+          if (e.value.any(tx.inputs.contains)) e.key,
+      ];
+      if (replaced.isNotEmpty && fee < replaced.fold<int>(size, (sum, id) => sum + fees[id]!)) {
+        return _error(-26, 'insufficient fee, rejecting replacement');
       }
+      replaced.forEach(mempool.remove);
+      fees[tx.txid] = fee;
       mempool[tx.txid] = tx.inputs;
     }
     return switch (broadcast) {
@@ -155,7 +169,7 @@ class FakeNode {
   }
 
   /// Reads a signed SegWit payment, independently of the wallet's own code.
-  static ({String txid, List<String> inputs}) decode(String raw) {
+  static ({String txid, List<String> inputs, int outSats}) decode(String raw) {
     final b = Uint8List.fromList(HEX.decode(raw));
     var p = 6; // version, marker, flag
     int varInt() {
@@ -175,13 +189,18 @@ class FakeNode {
       p += 4;
       inputs.add('$id:$vout');
     }
+    var outSats = 0;
     for (var n = varInt(); n > 0; n--) {
+      for (var i = 7, sats = 0; i >= 0; i--) {
+        sats = sats * 256 + b[p + i];
+        if (i == 0) outSats += sats;
+      }
       p += 8;
       final script = varInt();
       p += script;
     }
     final stripped = [...b.sublist(0, 4), ...b.sublist(6, p), ...b.sublist(b.length - 4)];
     final hash = sha256.convert(sha256.convert(stripped).bytes).bytes;
-    return (txid: HEX.encode(hash.reversed.toList()), inputs: inputs);
+    return (txid: HEX.encode(hash.reversed.toList()), inputs: inputs, outSats: outSats);
   }
 }

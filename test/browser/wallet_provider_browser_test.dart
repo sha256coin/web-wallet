@@ -96,6 +96,33 @@ void main() {
     expect(web.window.localStorage.getItem('s256_pending_payments_v1'), isNull);
   });
 
+  test('cancel: offered after "Check now", survives a reload, confirmed by a block', () async {
+    final p = await openTab();
+    node.broadcast = Broadcast.requestLost;
+    await online(() => p.sendTransaction(other, 0.7, manualFeeRateCoinPerKb: 0.00002));
+    node.broadcast = Broadcast.ok;
+    final payment = p.unknownPayments.single;
+    await online(p.checkUnknownPayments); // the timer
+    expect(p.canCancel(payment), isFalse);
+    await online(p.checkPaymentsNow); // the button
+    expect(p.canCancel(payment), isTrue);
+
+    final quote = await online(() => p.quoteCancel(payment));
+    await online(() => p.cancelPayment(payment, quote));
+    final cancel = p.unknownPayments.single.cancel!;
+    expect(node.mempool.keys, [cancel.txid]);
+    expect(p.message, isNot(contains('Cancelled')));
+    final blocked = await online(() => p.sendTransaction(other, 0.1));
+    expect(blocked['message'], startsWith('Cancelling. The original payment may still go through.'));
+
+    final after = await openTab();
+    expect(after.unknownPayments.single.cancel!.txid, cancel.txid);
+    node.mine([cancel.txid]);
+    await online(after.checkUnknownPayments);
+    expect(after.unknownPayments, isEmpty);
+    expect(after.message, startsWith('✅ Cancelled.'));
+  });
+
   test('a batch that stops never goes on as a single payment', () async {
     node.coins.clear();
     for (var i = 1; i <= 121; i++) {

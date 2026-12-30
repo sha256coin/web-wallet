@@ -5,6 +5,16 @@ import 'rpc_errors.dart';
 
 typedef RpcCall = Future<Map<String, dynamic>?> Function(String method, List<dynamic> params);
 
+/// The signed transaction that sends the coins of a payment back to the wallet.
+class PaymentCancel {
+  final String txid;
+  final String rawTx;
+  final int feeSats;
+  const PaymentCancel({required this.txid, required this.rawTx, required this.feeSats});
+
+  double get fee => feeSats / 1e8;
+}
+
 /// A signed payment, written down before it is broadcast. While it is on the
 /// list nobody knows yet whether the network has it. Holds no keys.
 class PendingPayment {
@@ -20,11 +30,18 @@ class PendingPayment {
 
   /// Spent coins as "txid:vout".
   final List<String> inputs;
+
+  /// What each of those coins is worth.
+  final List<int> inputSats;
   final DateTime createdAt;
 
   /// Block height at which one of the coins was first seen spent by another
   /// confirmed payment.
   final int? conflictHeight;
+
+  /// Set once the user tried to cancel. From then on only a block decides:
+  /// whichever of the two it confirms.
+  final PaymentCancel? cancel;
 
   const PendingPayment({
     required this.txid,
@@ -35,15 +52,23 @@ class PendingPayment {
     required this.feeSats,
     required this.changeSats,
     required this.inputs,
+    required this.inputSats,
     required this.createdAt,
     this.conflictHeight,
+    this.cancel,
   });
 
   double get amount => amountSats / 1e8;
   double get fee => feeSats / 1e8;
   double get change => changeSats / 1e8;
 
-  PendingPayment withConflictHeight(int? height) => PendingPayment(
+  /// What the network gets: change too small to pay out is part of the fee.
+  int get paidFeeSats => feeSats + (changeSats <= 546 ? changeSats : 0);
+
+  PendingPayment withConflictHeight(int? height) => _copy(height, cancel);
+  PendingPayment withCancel(PaymentCancel? c) => _copy(conflictHeight, c);
+
+  PendingPayment _copy(int? height, PaymentCancel? c) => PendingPayment(
         txid: txid,
         rawTx: rawTx,
         owners: owners,
@@ -52,8 +77,10 @@ class PendingPayment {
         feeSats: feeSats,
         changeSats: changeSats,
         inputs: inputs,
+        inputSats: inputSats,
         createdAt: createdAt,
         conflictHeight: height,
+        cancel: c,
       );
 
   Map<String, dynamic> toJson() => {
@@ -65,8 +92,11 @@ class PendingPayment {
         'feeSats': feeSats,
         'changeSats': changeSats,
         'inputs': inputs,
+        'inputSats': inputSats,
         'createdAt': createdAt.millisecondsSinceEpoch,
         if (conflictHeight != null) 'conflictHeight': conflictHeight,
+        if (cancel != null)
+          'cancel': {'txid': cancel!.txid, 'rawTx': cancel!.rawTx, 'feeSats': cancel!.feeSats},
       };
 
   factory PendingPayment.fromJson(Map<String, dynamic> j) => PendingPayment(
@@ -78,8 +108,14 @@ class PendingPayment {
         feeSats: j['feeSats'] as int,
         changeSats: j['changeSats'] as int,
         inputs: (j['inputs'] as List).cast<String>(),
+        inputSats: (j['inputSats'] as List).cast<int>(),
         createdAt: DateTime.fromMillisecondsSinceEpoch(j['createdAt'] as int),
         conflictHeight: j['conflictHeight'] as int?,
+        cancel: switch (j['cancel']) {
+          final Map<String, dynamic> c => PaymentCancel(
+              txid: c['txid'] as String, rawTx: c['rawTx'] as String, feeSats: c['feeSats'] as int),
+          _ => null,
+        },
       );
 }
 
@@ -140,11 +176,26 @@ class PendingPayments {
   Future<bool> add(PendingPayment payment) => _locked(() async =>
       _save([...(await _load()).where((p) => p.txid != payment.txid), payment]));
 
-  Future<void> remove(String txid) =>
-      _locked(() async => _save((await _load()).where((p) => p.txid != txid).toList()));
+  Future<PendingPayment?> find(String txid) => _locked(() async =>
+      (await _load()).where((p) => p.txid == txid).firstOrNull);
 
-  Future<void> update(PendingPayment payment) => _locked(() async =>
-      _save([for (final p in await _load()) p.txid == payment.txid ? payment : p]));
+  /// False when it stays on the list because a cancel was added meanwhile
+  /// (another browser tab) that the caller did not know about.
+  Future<bool> remove(String txid, {String? cancelTxid}) => _locked(() async {
+        final list = await _load();
+        if (list.any((p) => p.txid == txid && p.cancel?.txid != cancelTxid)) return false;
+        await _save(list.where((p) => p.txid != txid).toList());
+        return true;
+      });
+
+  /// Changes the entry as it is stored now. False when it is gone or could not
+  /// be stored.
+  Future<bool> change(String txid, PendingPayment Function(PendingPayment) edit) =>
+      _locked(() async {
+        final list = await _load();
+        if (!list.any((p) => p.txid == txid)) return false;
+        return _save([for (final p in list) p.txid == txid ? edit(p) : p]);
+      });
 }
 
 enum PaymentStatus {
@@ -158,6 +209,9 @@ enum PaymentStatus {
   /// blocks ago or more.
   cannotConfirm,
 
+  /// The coins went back to the wallet instead, confirmed in a block.
+  cancelled,
+
   /// Refused before it could reach the network.
   rejected,
 }
@@ -169,6 +223,8 @@ class PaymentResult {
   final String? reason;
   const PaymentResult(this.status, [this.reason]);
 }
+
+enum _Seen { inBlock, inMempool, never, unknown }
 
 /// Broadcasts a signed payment and finds out what became of it.
 class PaymentChecker {
@@ -185,8 +241,61 @@ class PaymentChecker {
   Future<PaymentResult> resend(PendingPayment payment) async {
     final before = await check(payment);
     if (before.status != PaymentStatus.unknown) return before;
-    return _broadcast(payment, first: false);
+    final cancel = (await _current(payment)).cancel;
+    if (cancel == null) return _broadcast(payment, first: false);
+    try {
+      await _rpc('sendrawtransaction', [cancel.rawTx]);
+    } catch (_) {
+      // The check below tells.
+    }
+    return check(payment);
   }
+
+  /// Tries to get [cancel] confirmed instead of [payment]. It is stored before
+  /// it is broadcast. [PaymentStatus.unknown] means: on its way, and the
+  /// original may still go through. [PaymentStatus.rejected]: nothing changed.
+  Future<PaymentResult> cancel(PendingPayment payment, PaymentCancel cancel) async {
+    if (await _look(payment.txid) == _Seen.inBlock) {
+      return await _settled(payment, PaymentStatus.accepted);
+    }
+    var stored = false;
+    try {
+      stored = await _payments.change(payment.txid, (p) => p.cancel == null ? p.withCancel(cancel) : p);
+    } catch (_) {}
+    if (!stored) {
+      return const PaymentResult(PaymentStatus.rejected,
+          'The cancel could not be saved on this device, so it was not sent. Free some storage and try again.');
+    }
+    final current = await _current(payment);
+    if (current.cancel?.txid != cancel.txid) return check(current); // cancelled in another tab
+
+    String? refused;
+    try {
+      final reply = await _rpc('sendrawtransaction', [cancel.rawTx]);
+      final error = reply?['error'];
+      if (error is Map && error['message'] is String) {
+        final text = error['message'] as String;
+        if (!_alreadyThere(error['code'], text) && await _look(cancel.txid) == _Seen.never) {
+          refused = 'The network did not accept the cancel. The original payment may still go through.';
+        }
+      }
+    } on RpcHttpException catch (e) {
+      if (e.neverReachedNode) refused = friendlyError(e);
+    } catch (_) {
+      // No answer: the node may have it anyway.
+    }
+    if (refused != null) {
+      await _payments.change(
+          payment.txid, (p) => p.cancel?.txid == cancel.txid ? p.withCancel(null) : p);
+    }
+    final now = await check(current);
+    return refused != null && now.status == PaymentStatus.unknown
+        ? PaymentResult(PaymentStatus.rejected, refused)
+        : now;
+  }
+
+  Future<PendingPayment> _current(PendingPayment payment) async =>
+      await _payments.find(payment.txid) ?? payment;
 
   Future<PaymentResult> _broadcast(PendingPayment payment, {required bool first}) async {
     String? reason;
@@ -203,7 +312,7 @@ class PaymentChecker {
         if (first && !reason.contains('missingorspent')) {
           return await _settled(payment, PaymentStatus.rejected, _refused(reason));
         }
-        if (first && await _nodeNeverSaw(payment)) {
+        if (first && await _look(payment.txid) == _Seen.never) {
           return await _settled(payment, PaymentStatus.rejected, _refused(reason));
         }
       }
@@ -228,15 +337,6 @@ class PaymentChecker {
         m.contains('already in utxo set');
   }
 
-  Future<bool> _nodeNeverSaw(PendingPayment payment) async {
-    try {
-      final reply = await _rpc('getrawtransaction', [payment.txid, true]);
-      return _isDefiniteNo(reply);
-    } catch (_) {
-      return false;
-    }
-  }
-
   // Only a node with a full transaction index can say this for certain.
   static bool _isDefiniteNo(Map<String, dynamic>? reply) {
     final error = reply?['error'];
@@ -245,23 +345,43 @@ class PaymentChecker {
         '${error['message']}'.contains('No such mempool or blockchain transaction');
   }
 
-  /// Looks the payment up. Takes it off the list once its fate is certain.
-  Future<PaymentResult> check(PendingPayment payment) async {
+  Future<_Seen> _look(String txid) async {
+    _Seen seen(Object? confirmations) =>
+        confirmations is num && confirmations > 0 ? _Seen.inBlock : _Seen.inMempool;
     try {
-      final reply = await _rpc('getrawtransaction', [payment.txid, true]);
+      final reply = await _rpc('getrawtransaction', [txid, true]);
       final tx = reply?['result'];
-      if (tx is Map && tx['txid'] == payment.txid) return await _settled(payment, PaymentStatus.accepted);
+      if (tx is Map && tx['txid'] == txid) return seen(tx['confirmations']);
+      if (_isDefiniteNo(reply)) return _Seen.never;
 
-      if (!_isDefiniteNo(reply)) {
-        // No index on this node: an unspent output of it is proof as well.
-        for (var vout = 0; vout < 3; vout++) {
-          final out = await _rpc('gettxout', [payment.txid, vout, true]);
-          if (out?['error'] == null && out?['result'] is Map) {
-            return await _settled(payment, PaymentStatus.accepted);
-          }
-        }
-        return const PaymentResult(PaymentStatus.unknown);
+      // No index on this node: an unspent output of it is proof as well.
+      for (var vout = 0; vout < 3; vout++) {
+        final out = await _rpc('gettxout', [txid, vout, true]);
+        final coin = out?['result'];
+        if (out?['error'] == null && coin is Map) return seen(coin['confirmations']);
       }
+    } catch (_) {
+      // The lookup itself failed.
+    }
+    return _Seen.unknown;
+  }
+
+  /// Looks the payment up. Takes it off the list once its fate is certain.
+  Future<PaymentResult> check(PendingPayment listed) async {
+    try {
+      final payment = await _current(listed);
+      final cancel = payment.cancel;
+      final original = await _look(payment.txid);
+      // While cancelling, the mempool proves nothing: either can replace the other.
+      if (original == _Seen.inBlock || (original == _Seen.inMempool && cancel == null)) {
+        return await _settled(payment, PaymentStatus.accepted);
+      }
+      if (cancel != null) {
+        final back = await _look(cancel.txid);
+        if (back == _Seen.inBlock) return await _settled(payment, PaymentStatus.cancelled);
+        if (back != _Seen.never) return const PaymentResult(PaymentStatus.unknown);
+      }
+      if (original != _Seen.never) return const PaymentResult(PaymentStatus.unknown);
 
       // Never seen. It is lost for good only when a block spends one of its
       // coins, and that block is deep enough not to be undone.
@@ -280,9 +400,11 @@ class PaymentChecker {
         }
       }
       if (!conflict) {
-        if (payment.conflictHeight != null) await _payments.update(payment.withConflictHeight(null));
+        if (payment.conflictHeight != null) {
+          await _payments.change(payment.txid, (p) => p.withConflictHeight(null));
+        }
       } else if (payment.conflictHeight == null || height < payment.conflictHeight!) {
-        await _payments.update(payment.withConflictHeight(height));
+        await _payments.change(payment.txid, (p) => p.withConflictHeight(height));
       } else if (height - payment.conflictHeight! >= conflictDepth) {
         return await _settled(payment, PaymentStatus.cannotConfirm);
       }
@@ -294,7 +416,9 @@ class PaymentChecker {
 
   Future<PaymentResult> _settled(PendingPayment payment, PaymentStatus status, [String? reason]) async {
     try {
-      await _payments.remove(payment.txid);
+      if (!await _payments.remove(payment.txid, cancelTxid: payment.cancel?.txid)) {
+        return const PaymentResult(PaymentStatus.unknown);
+      }
     } catch (_) {
       // Still listed: the next check settles it again.
     }

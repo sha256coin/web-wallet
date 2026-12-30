@@ -9,6 +9,7 @@ import 'package:bech32/bech32.dart';
 import 'package:base_x/base_x.dart';
 import 'package:bip39/bip39.dart' as bip39;
 import 'package:hex/hex.dart';
+import 'payment_cancel.dart';
 import 'pending_payment.dart';
 import '../services/s256_signer.dart';
 import 'rpc_errors.dart';
@@ -566,8 +567,9 @@ class WalletService {
 
     // An earlier payment with an unknown status may still go through: a new
     // one could pay twice.
-    if ((await payments.forAddress(fromAddress)).isNotEmpty) {
-      return {'success': false, 'blocked': true, 'message': statusUnknownMessage};
+    final open = await payments.forAddress(fromAddress);
+    if (open.isNotEmpty) {
+      return {'success': false, 'blocked': true, 'message': blockedMessage(open)};
     }
 
     // ── 1. Get UTXOs ────────────────────────────────────────────────────────
@@ -792,6 +794,7 @@ class WalletService {
         feeSats: actualFeeSats,
         changeSats: isSweep ? 0 : inputSumSats - requestedAmountSats - actualFeeSats,
         inputs: [for (final i in inputs) '${i.txid}:${i.vout}'],
+        inputSats: [for (final i in inputs) i.satoshis],
         createdAt: DateTime.now(),
       );
       return _storeAndBroadcast(
@@ -941,6 +944,7 @@ class WalletService {
           'message': statusUnknownMessage,
         };
       case PaymentStatus.rejected:
+      case PaymentStatus.cancelled:
       case PaymentStatus.cannotConfirm:
         final reason = result.reason ?? 'Unknown error';
         if (reason.contains('insufficient fee') || reason.contains('rejecting replacement')) {
@@ -953,6 +957,26 @@ class WalletService {
         return {'success': false, 'message': reason};
     }
   }
+
+  /// The fee for cancelling [payment], and what comes back.
+  Future<CancelQuote> cancelQuote(
+      String rpcUrl, String rpcUser, String rpcPassword, PendingPayment payment) async {
+    final mempool = rpcResult(await rpcRequest(rpcUrl, rpcUser, rpcPassword, 'getmempoolinfo', []));
+    final incremental = mempool is Map ? mempool['incrementalrelayfee'] : null;
+    final rate = await resolveFeeRate(rpcUrl, rpcUser, rpcPassword);
+    return CancelQuote.of(
+      payment,
+      feeRate: rate['success'] == true ? (rate['feeRate'] as num).toDouble() : 0,
+      incrementalRate: incremental is num ? incremental.toDouble() : 0,
+    );
+  }
+
+  static String blockedMessage(List<PendingPayment> open) =>
+      open.any((p) => p.cancel != null) ? cancellingMessage : statusUnknownMessage;
+
+  static const String cancellingMessage =
+      'Cancelling. The original payment may still go through. '
+      'Wait until one of the two is confirmed before you send again.';
 
   static const String statusUnknownMessage =
       'Status unknown: the server did not confirm your payment. It may have gone through. '

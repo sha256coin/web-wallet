@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import '../models/wallet_model.dart';
 import '../models/transaction_model.dart';
+import '../services/payment_cancel.dart';
 import '../services/pending_payment.dart';
 import '../services/rpc_errors.dart';
 import '../services/wallet_service.dart';
@@ -26,6 +27,7 @@ class WalletProvider with ChangeNotifier {
   late final PendingPayments _payments =
       PendingPayments(_storage.pendingPayments, allowMemoryOnly: true);
   List<PendingPayment> _unknownPayments = [];
+  final Set<String> _checkedPayments = {};
   bool _isCheckingPayments = false;
   bool _isSending = false;
   Timer? _paymentTimer;
@@ -569,6 +571,37 @@ class WalletProvider with ChangeNotifier {
   /// Asks the network about payments with an unknown status.
   Future<void> checkUnknownPayments() => _settlePayments((checker, p) => checker.check(p));
 
+  /// "Check now". Only after it can a payment be cancelled.
+  Future<void> checkPaymentsNow() async {
+    await checkUnknownPayments();
+    _checkedPayments.addAll(_unknownPayments.map((p) => p.txid));
+    notifyListeners();
+  }
+
+  bool canCancel(PendingPayment p) =>
+      p.cancel == null && _checkedPayments.contains(p.txid) && p.owners.first == _wallet?.address;
+
+  /// What cancelling [p] costs, or why it is not possible right now.
+  Future<CancelQuote> quoteCancel(PendingPayment p) async {
+    try {
+      return await _walletService.cancelQuote(_rpcUrl, _rpcUser, _rpcPassword, p);
+    } catch (e) {
+      return CancelQuote(0, 0, friendlyError(e));
+    }
+  }
+
+  /// Tries to send the coins of [p] back to this wallet instead.
+  Future<void> cancelPayment(PendingPayment p, CancelQuote quote) async {
+    if (!canCancel(p) || quote.problem != null) return;
+    final wif = _wallet!.privateKey;
+    // The timer may just be checking; the tap must not get lost.
+    while (_isCheckingPayments) {
+      await Future.delayed(const Duration(milliseconds: 100));
+    }
+    await _settlePayments((checker, q) =>
+        q.txid == p.txid ? checker.cancel(q, signCancel(q, quote, wif)) : checker.check(q));
+  }
+
   /// Sends the same signed payments again; they can never pay twice.
   Future<void> resendUnknownPayments() => _settlePayments((checker, p) => checker.resend(p));
 
@@ -580,6 +613,7 @@ class WalletProvider with ChangeNotifier {
     notifyListeners();
     var settled = false;
     try {
+      if (_message.contains(WalletService.statusUnknownMessage)) _message = '';
       final checker =
           _walletService.paymentChecker(_rpcUrl, _rpcUser, _rpcPassword, _payments);
       for (final p in await _payments.forAddress(address)) {
@@ -588,7 +622,14 @@ class WalletProvider with ChangeNotifier {
         if (result.status == PaymentStatus.accepted) {
           settled = true;
           _localPendingTxs.add(p.txid);
-          _message = '✅ Your payment went through. TXID: ${p.txid}';
+          final tried = p.cancel != null;
+          _message = '✅ Your payment went through${tried ? ' before it could be cancelled' : ''}. '
+              'TXID: ${p.txid}';
+        } else if (result.status == PaymentStatus.cancelled) {
+          settled = true;
+          _message = '✅ Cancelled. The coins are back in your wallet, minus the network fee.';
+        } else if (result.status == PaymentStatus.rejected) {
+          _message = '⚠️ ${result.reason}';
         } else if (result.status == PaymentStatus.cannotConfirm) {
           settled = true;
           _message = '❌ Your payment was not made: its coins were used by another payment. '
@@ -663,7 +704,7 @@ class WalletProvider with ChangeNotifier {
       }
 
       if (_unknownPayments.isNotEmpty) {
-        return {'success': false, 'blocked': true, 'message': WalletService.statusUnknownMessage};
+        return {'success': false, 'blocked': true, 'message': WalletService.blockedMessage(_unknownPayments)};
       }
       if (_isSending) {
         return {'success': false, 'message': 'Transaction already in progress. Please wait.'};

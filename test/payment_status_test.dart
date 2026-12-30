@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hex/hex.dart';
 import 'package:http/http.dart' as http;
 
+import 'package:s256_web_wallet/services/payment_cancel.dart';
 import 'package:s256_web_wallet/services/pending_payment.dart';
 import 'package:s256_web_wallet/services/rpc_errors.dart';
 import 'package:s256_web_wallet/services/s256_signer.dart';
@@ -220,6 +221,160 @@ void main() {
       await check();
       node.height += 100;
       expect(await check(), PaymentStatus.unknown);
+    });
+  });
+
+  group('cancelling', () {
+    late PendingPayment lost;
+    Future<PendingPayment> stored() async => (await payments.forAddress(address)).single;
+
+    /// A payment with an unknown status; [reached] tells whether the node has it.
+    Future<void> unknownPayment({required bool reached, double amount = 0.5}) async {
+      node.broadcast = reached ? Broadcast.replyLost : Broadcast.requestLost;
+      node.override['getrawtransaction'] = 503;
+      expect((await send(amount))['statusUnknown'], isTrue);
+      node.broadcast = Broadcast.ok;
+      node.override.clear();
+      lost = await stored();
+    }
+
+    Future<PaymentResult> cancel() async {
+      final quote = await online(() => service.cancelQuote(url, '', '', lost));
+      expect(quote.problem, isNull);
+      return online(() => checker().cancel(lost, signCancel(lost, quote, wallet['privateKey']!)));
+    }
+
+    test('the same coins, back to the own address, one output', () async {
+      await unknownPayment(reached: false);
+      expect((await cancel()).status, PaymentStatus.unknown);
+      final entry = await stored();
+      final tx = FakeNode.decode(entry.cancel!.rawTx);
+      expect(tx.inputs, lost.inputs);
+      expect(tx.txid, entry.cancel!.txid);
+      expect(tx.outSats + entry.cancel!.feeSats, lost.inputSats.reduce((a, b) => a + b));
+      expect(entry.cancel!.rawTx, contains('01${(tx.outSats).toRadixString(16).padLeft(16, '0').replaceAllMapped(RegExp('..'), (m) => '${m[0]} ').trim().split(' ').reversed.join()}16$script'));
+      expect(store.json, isNot(contains(wallet['privateKey']!)));
+    });
+
+    for (final reached in [true, false]) {
+      test('cancel wins (original ${reached ? 'in the mempool' : 'never reached the node'})', () async {
+        await unknownPayment(reached: reached);
+        expect(node.mempool.containsKey(lost.txid), reached);
+        expect((await cancel()).status, PaymentStatus.unknown);
+        final back = (await stored()).cancel!;
+        expect(node.mempool.keys, [back.txid]);
+
+        // Not cancelled before a block says so, and new payments wait.
+        expect(await check(), PaymentStatus.unknown);
+        final blocked = await send(0.1);
+        expect(blocked['blocked'], isTrue);
+        expect(blocked['message'], startsWith('Cancelling. The original payment may still go through.'));
+
+        node.mine([back.txid]);
+        expect(await check(), PaymentStatus.cancelled);
+        expect(await payments.forAddress(address), isEmpty);
+      });
+    }
+
+    test('original wins', () async {
+      await unknownPayment(reached: true);
+      await cancel();
+      // A miner that had not seen the cancel.
+      node.mempool
+        ..clear()
+        ..[lost.txid] = lost.inputs;
+      expect(await check(), PaymentStatus.unknown); // the mempool proves nothing now
+      node.mine([lost.txid]);
+      expect(await check(), PaymentStatus.accepted);
+      expect(await payments.forAddress(address), isEmpty);
+    });
+
+    test('original confirmed just before: paid, no cancel is sent', () async {
+      await unknownPayment(reached: true);
+      node.mine([lost.txid]);
+      final before = node.received.length;
+      expect((await cancel()).status, PaymentStatus.accepted);
+      expect(node.received, hasLength(before));
+    });
+
+    for (final mode in [Broadcast.requestLost, Broadcast.replyLost]) {
+      test('${mode.name} for the cancel: kept, sent again unchanged', () async {
+        await unknownPayment(reached: true);
+        node.broadcast = mode;
+        node.override['getrawtransaction'] = 503;
+        expect((await cancel()).status, PaymentStatus.unknown);
+        node.override.clear();
+        node.broadcast = Broadcast.ok;
+
+        // The app is closed and opened again.
+        payments = PendingPayments(store);
+        final kept = (await stored()).cancel!;
+        expect((await online(() => checker().resend(lost))).status, PaymentStatus.unknown);
+        expect(node.received.last, kept.rawTx);
+        expect(node.mempool.keys, [kept.txid]);
+        node.mine([kept.txid]);
+        expect(await check(), PaymentStatus.cancelled);
+      });
+    }
+
+    test('it is stored before it is sent, and not sent when that fails', () async {
+      await unknownPayment(reached: true);
+      final before = node.received.length;
+      store.broken = true;
+      expect((await cancel()).status, PaymentStatus.rejected);
+      expect(node.received, hasLength(before));
+      store.broken = false;
+      expect((await stored()).cancel, isNull);
+    });
+
+    test('refused by the node, or never got there: nothing changes', () async {
+      await unknownPayment(reached: false);
+      node.broadcast = Broadcast.reject;
+      expect((await cancel()).status, PaymentStatus.rejected);
+      expect((await stored()).cancel, isNull);
+      node.broadcast = Broadcast.ok;
+      node.override['sendrawtransaction'] = 429;
+      expect((await cancel()).status, PaymentStatus.rejected);
+      expect((await stored()).cancel, isNull);
+      node.override.clear();
+      expect((await cancel()).status, PaymentStatus.unknown);
+    });
+
+    test('an old tab cannot drop the cancel of another one', () async {
+      await unknownPayment(reached: true);
+      final old = lost;
+      await cancel();
+      node.mempool
+        ..clear()
+        ..[old.txid] = old.inputs;
+      expect((await online(() => checker().check(old))).status, PaymentStatus.unknown);
+      expect((await stored()).cancel, isNotNull);
+      expect(await payments.remove(old.txid), isFalse);
+    });
+
+    test('a third payment took the coins: released after 6 blocks', () async {
+      await unknownPayment(reached: false);
+      node.broadcast = Broadcast.requestLost;
+      await cancel();
+      node.coins.remove(lost.inputs.first);
+      expect(await check(), PaymentStatus.unknown);
+      node.height += 6;
+      expect(await check(), PaymentStatus.cannotConfirm);
+    });
+
+    test('coins too small for the fee: said in simple words', () async {
+      node.coins.clear();
+      node.addCoin('cc' * 32, 0.000008, script);
+      await unknownPayment(reached: false, amount: 0.000004);
+      final quote = await online(() => service.cancelQuote(url, '', '', lost));
+      expect(quote.problem,
+          'This payment is too small to cancel: its coins cannot cover the network fee for it.');
+    });
+
+    test('a fee rate gone wild is refused', () async {
+      await unknownPayment(reached: false);
+      final quote = CancelQuote.of(lost, feeRate: 0.5, incrementalRate: 0.00001);
+      expect(quote.problem, contains('above the safety limit'));
     });
   });
 
