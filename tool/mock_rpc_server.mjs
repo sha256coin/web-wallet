@@ -13,7 +13,7 @@
 //   /html         answers everything with an HTML page
 //   /drop         resets every connection (a server that is up but unusable)
 //   /__sent       raw transactions received by sendrawtransaction
-//   /__reset      clears the log
+//   /__reset      clears the log and forgets the address with the coins
 import http from 'node:http';
 import { createHash } from 'node:crypto';
 
@@ -25,6 +25,16 @@ const BEST_BLOCK = sha256('best block');
 const HEIGHT = 5000;
 
 const sent = [];
+let funded; // the address with the coins: the first one scanned after a reset
+
+// The script a real node reports for a coin on addr(<s21q... address>).
+const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+function scriptOf(desc) {
+  const address = /^addr\((.+)\)$/.exec(desc)[1];
+  const words = [...address.slice(address.lastIndexOf('1') + 2, -6)].map((c) => CHARSET.indexOf(c));
+  const bits = words.map((w) => w.toString(2).padStart(5, '0')).join('');
+  return '0014' + BigInt('0b' + bits.slice(0, 160)).toString(16).padStart(40, '0');
+}
 
 // The txid a real node answers with: the hash of the transaction without its
 // witness data (the wallet compares it with its own).
@@ -76,15 +86,20 @@ function methodResult(mode, method, params) {
       return { feerate: hostile ? 200 : 0.00002, blocks: params[0] ?? 6 };
     case 'getrawmempool':
       return [];
-    case 'scantxoutset':
+    case 'scantxoutset': {
+      const asked = params[1].map((a) => a.desc);
+      funded ??= asked[0];
+      if (!asked.includes(funded)) return { success: true, total_amount: 0, unspents: [] };
+      const scriptPubKey = scriptOf(funded);
       return {
         success: true,
         total_amount: 1.5,
         unspents: [
-          { txid: sha256('utxo-1'), vout: 0, amount: 1.0, height: HEIGHT - 10 },
-          { txid: sha256('utxo-2'), vout: 1, amount: 0.5, height: HEIGHT - 20 },
+          { txid: sha256('utxo-1'), vout: 0, scriptPubKey, amount: 1.0, height: HEIGHT - 10 },
+          { txid: sha256('utxo-2'), vout: 1, scriptPubKey, amount: 0.5, height: HEIGHT - 20 },
         ],
       };
+    }
     case 'validateaddress':
       return { isvalid: typeof params[0] === 'string' && params[0].startsWith('S') };
     case 'gettxout':
@@ -121,7 +136,7 @@ const server = http.createServer((req, res) => {
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
 
   if (pathname === '/__sent') return send(res, 200, sent);
-  if (pathname === '/__reset') { sent.length = 0; return send(res, 200, {}); }
+  if (pathname === '/__reset') { sent.length = 0; funded = undefined; return send(res, 200, {}); }
   if (req.method !== 'POST') return send(res, 405, { error: 'Use POST' });
 
   let raw = '';
