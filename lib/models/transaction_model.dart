@@ -6,7 +6,9 @@ class TransactionModel {
   final TxDirection direction;
   final int confirmations;
   final DateTime? timestamp;
-  final String? counterpartyAddress; // recipient (sent) or sender (received)
+
+  /// Change of a payment that came back to an own address.
+  final double backToWallet;
 
   const TransactionModel({
     required this.txid,
@@ -14,7 +16,7 @@ class TransactionModel {
     required this.direction,
     required this.confirmations,
     this.timestamp,
-    this.counterpartyAddress,
+    this.backToWallet = 0,
   });
 
   bool get isConfirmed => confirmations > 0;

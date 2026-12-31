@@ -9,6 +9,9 @@ import 'package:bech32/bech32.dart';
 import 'package:base_x/base_x.dart';
 import 'package:bip39/bip39.dart' as bip39;
 import 'package:hex/hex.dart';
+import '../config.dart';
+import 'coin_choice.dart';
+import 'hd_addresses.dart';
 import 'payment_cancel.dart';
 import 'pending_payment.dart';
 import '../services/s256_signer.dart';
@@ -57,7 +60,7 @@ class WalletService {
     final mnemonic = normalizeSeedPhrase(input);
     if (!bip39.validateMnemonic(mnemonic)) return null;
 
-    final seed = await bip39.mnemonicToSeed(mnemonic);
+    final seed = seedOf(mnemonic, keepForNextUse: true);
     final root = bip32.BIP32.fromSeed(seed);
 
     final child = root.derivePath("m/44'/0'/0'/0/0");
@@ -213,19 +216,18 @@ class WalletService {
     throw const RpcReplyException('not a JSON object');
   }
 
-  // Get UTXOs for address
-  Future<List<Map<String, dynamic>>> getUtxos(
+  /// One scan over [addresses]. Anything but a complete one throws: "could not
+  /// look" must never be read as "no coins".
+  Future<({int height, Object? block, List<Map<String, dynamic>> coins})> _scan(
     String rpcUrl,
     String rpcUser,
     String rpcPassword,
-    String address,
+    List<String> addresses,
   ) async {
-    // 1. Get confirmed UTXOs from the chain. Anything but a complete scan
-    // throws: "could not look" must never be read as "no coins".
     final scan = rpcResult(await rpcRequest(rpcUrl, rpcUser, rpcPassword, 'scantxoutset', [
       'start',
       [
-        {'desc': 'addr($address)'}
+        for (final a in addresses) {'desc': 'addr($a)'}
       ]
     ]));
     if (scan is! Map || scan['success'] != true || scan['unspents'] is! List) {
@@ -240,13 +242,15 @@ class WalletService {
     // scantxoutset already returns each output's scriptPubKey. Keeping it
     // saves sendTransaction one gettxout round trip per UTXO, which made a
     // send from a wallet with hundreds of UTXOs take tens of seconds. Only
-    // the address's own script is accepted: addr(<address>) can't match
+    // the scripts of these addresses are accepted: addr(<address>) can't match
     // any other, so anything else from the server is dropped and looked up.
-    String? ownScript;
-    try {
-      ownScript = HEX.encode(S256Signer.scriptFromAddress(address));
-    } catch (_) {}
-    final List<Map<String, dynamic>> confirmedUtxos = [];
+    final owners = <String, String>{};
+    for (final a in addresses) {
+      try {
+        owners[HEX.encode(S256Signer.scriptFromAddress(a))] = a;
+      } catch (_) {}
+    }
+    final List<Map<String, dynamic>> coins = [];
     for (final u in scan['unspents'] as List) {
       final int utxoHeight = (u['height'] as num).toInt();
       final int conf = utxoHeight > 0 && currentHeight >= utxoHeight
@@ -254,17 +258,78 @@ class WalletService {
           : 1;
       final script = u['scriptPubKey'];
       final amount = u['amount'];
-      confirmedUtxos.add({
+      final owner = script is String ? owners[script.toLowerCase()] : null;
+      if (owner == null && addresses.length > 1) {
+        // Nobody could tell which address, and so which key, it belongs to.
+        throw const RpcReplyException('a coin without its address');
+      }
+      coins.add({
         'txid': u['txid'] as String,
         'vout': (u['vout'] as num).toInt(),
         'amount': amount is num ? amount.toDouble() : double.parse(amount as String),
         'height': utxoHeight,
         'confirmations': conf,
+        'address': owner ?? addresses.single,
         if (u['coinbase'] == true) 'coinbase': true,
-        if (script is String && ownScript != null && script.toLowerCase() == ownScript)
-          'scriptPubKey': ownScript,
+        if (owner != null) 'scriptPubKey': (script as String).toLowerCase(),
       });
     }
+    return (height: currentHeight, block: scan['bestblock'], coins: coins);
+  }
+
+  /// The RPC proxy takes at most this many addresses in one scan.
+  static const int _scanLimit = 500;
+
+  /// The confirmed coins of all addresses of a seed wallet. Normally one scan;
+  /// more only when it turns out that the wallet used later addresses.
+  Future<List<Map<String, dynamic>>> _scanAll(
+      String rpcUrl, String rpcUser, String rpcPassword, WalletAddresses own) async {
+    final history = own.refreshHistory();
+    var waited = false;
+    for (var attempt = 0; attempt < 4; attempt++) {
+      final coins = <Map<String, dynamic>>[];
+      final done = <String>{};
+      final tips = <Object?>{};
+      while (true) {
+        final open = [
+          for (final a in await own.searched())
+            if (!done.contains(a.address)) a.address,
+        ];
+        if (open.isEmpty) {
+          if (waited) break;
+          await history;
+          waited = true;
+          continue;
+        }
+        final part = open.sublist(0, min(_scanLimit, open.length));
+        final scan = await _scan(rpcUrl, rpcUser, rpcPassword, part);
+        done.addAll(part);
+        coins.addAll(scan.coins);
+        tips.add(scan.block ?? scan.height);
+        own.noteUsed([for (final c in scan.coins) own.ofAddress(c['address'] as String)!]);
+      }
+      // A block between two scans could move a coin from one to the other, and
+      // it would count twice or not at all.
+      if (tips.length == 1) return coins;
+    }
+    throw const RpcReplyException('new blocks during every scan');
+  }
+
+  /// The coins of [address], or of all addresses of the wallet when [own] is
+  /// given. Each one carries the 'address' it is on.
+  Future<List<Map<String, dynamic>>> getUtxos(
+    String rpcUrl,
+    String rpcUser,
+    String rpcPassword,
+    String address, {
+    WalletAddresses? own,
+  }) async {
+    // 1. Get confirmed UTXOs from the chain.
+    final confirmedUtxos = own == null
+        ? (await _scan(rpcUrl, rpcUser, rpcPassword, [address])).coins
+        : await _scanAll(rpcUrl, rpcUser, rpcPassword, own);
+    bool isOurs(Object? a) =>
+        a is String && (own == null ? a == address : own.ofAddress(a) != null);
 
     // 2. Get the mempool. Without it a coin that was just spent would look
     // spendable, so a failure here fails the whole refresh too.
@@ -308,7 +373,8 @@ class WalletService {
         final addresses = scriptPubKey['addresses'] as List<dynamic>? ?? [];
         final String? singleAddr = scriptPubKey['address'] as String?;
         
-        if (addresses.contains(address) || (singleAddr != null && singleAddr == address)) {       
+        final owner = [singleAddr, ...addresses].where(isOurs).firstOrNull;
+        if (owner != null) {
           // --- Safe Numeric Parsing ---
           double parsedAmount = 0.0;
           final rawValue = vout['value'];
@@ -321,12 +387,26 @@ class WalletService {
             'txid': txid,
             'vout': vout['n'] ?? 0,
             'amount': parsedAmount, // Safely parsed amount
+            'address': owner as String,
             'confirmations': 0,
           });
           hasMempoolActivity = true;
         }
       }
     } 
+
+    // An unconfirmed coin that is spent again already is not ours to count.
+    incomingFromMempool.removeWhere(
+        (u) => spentInMempool.contains('${u['txid']}:${u['vout']}'));
+    if (own != null) {
+      own.noteUsed([for (final u in incomingFromMempool) own.ofAddress(u['address'] as String)!]);
+      own.noteSpent([
+        for (final u in confirmedUtxos)
+          if (spentInMempool.contains('${u['txid']}:${u['vout']}'))
+            own.ofAddress(u['address'] as String)!,
+      ]);
+      await own.settle();
+    }
 
     // 4. Merge Confirmed and Mempool
     for (var utxo in confirmedUtxos) {
@@ -525,6 +605,10 @@ class WalletService {
     }
   }
 
+  /// Size of a payment with change, in vbytes.
+  static int _paymentSize(int inputs, String toAddress) =>
+      11 + inputs * 68 + (toAddress.toLowerCase().startsWith('s2') ? 31 : 34) + 31;
+
   // Send transaction
   Future<Map<String, dynamic>> sendTransaction(
     String rpcUrl,
@@ -539,6 +623,7 @@ class WalletService {
     String? message,
     required PendingPayments payments,
     List<String> alsoShowFor = const [],
+    WalletAddresses? own,
   }) async {
     int toSats(num coins) => (coins.toDouble() * 1e8).round();
     double toCoins(int sats) => sats / 1e8;
@@ -576,8 +661,8 @@ class WalletService {
     }
 
     // ── 1. Get UTXOs ────────────────────────────────────────────────────────
-    final allUtxos = await getUtxos(rpcUrl, rpcUser, rpcPassword, fromAddress);
-    final utxos = (preSelectedUtxos != null && preSelectedUtxos.isNotEmpty)
+    final allUtxos = await getUtxos(rpcUrl, rpcUser, rpcPassword, fromAddress, own: own);
+    var utxos = (preSelectedUtxos != null && preSelectedUtxos.isNotEmpty)
         ? preSelectedUtxos
         : allUtxos.where(isSpendable).toList();
 
@@ -618,7 +703,7 @@ class WalletService {
       // Fallback directly to script generation from address if RPC fails
       if (utxo['scriptPubKey'] == null || (utxo['scriptPubKey'] as String).isEmpty) {
         try {
-          final generatedScript = S256Signer.scriptFromAddress(fromAddress);
+          final generatedScript = S256Signer.scriptFromAddress(utxo['address'] as String? ?? fromAddress);
           utxo['scriptPubKey'] = HEX.encode(generatedScript);
         } catch (_) {
           return {
@@ -660,6 +745,25 @@ class WalletService {
 
     final double feeRate = (feeResolution['feeRate'] as num).toDouble();
 
+    // A seed wallet empties the addresses it pays from. In coin control the
+    // user's own choice stands.
+    final byAddress = own == null || isSweep || (preSelectedUtxos?.isNotEmpty ?? false)
+        ? null
+        : chooseCoins(
+            utxos,
+            amountSats: requestedAmountSats,
+            feeFor: (n) => estimateFeeSats(feeRate, _paymentSize(n, toAddress) + opReturnOutputSize),
+            feeOk: (n) =>
+                FeeGuard.check(
+                  feeSats: estimateFeeSats(feeRate, _paymentSize(n, toAddress) + opReturnOutputSize),
+                  vbytes: _paymentSize(n, toAddress) + opReturnOutputSize,
+                  amountSats: requestedAmountSats,
+                ) ==
+                null,
+          );
+    if (byAddress != null) utxos = byAddress;
+    final useAll = isSweep || byAddress != null;
+
     // ── 4. UTXO selection + sizing loop ─────────────────────────────────────
     final selectedUtxos = <Map<String, dynamic>>[];
     int inputSumSats = 0;
@@ -667,7 +771,7 @@ class WalletService {
       selectedUtxos.add(utxos[i]);
       inputSumSats += toSats((utxos[i]['amount'] as num).toDouble());
 
-      if (isSweep && i < utxos.length - 1) continue; 
+      if (useAll && i < utxos.length - 1) continue;
 
       // Precise sizing depending on destination type
       final inputCount = selectedUtxos.length;
@@ -692,13 +796,30 @@ class WalletService {
           : requestedAmountSats + actualFeeSats;
       if (inputSumSats < neededSats) continue;
 
+      // ── One key per input, and where the change goes ───────────────────
+      final keys = <String, String>{};
+      var changeTo = fromAddress;
+      if (own != null) {
+        try {
+          for (final u in selectedUtxos) {
+            final script = (u['scriptPubKey'] as String).toLowerCase();
+            final owner = own.ofScript(script);
+            if (owner == null) throw StateError('A coin is not on an address of this wallet.');
+            keys[script] = own.wifOf(owner);
+          }
+          changeTo = own.changeTarget().address;
+        } on StateError catch (e) {
+          return {'success': false, 'message': e.message};
+        }
+      }
+
       // ── Build S256TxInput list ─────────────────────────────────────────
       final inputs = <S256TxInput>[];
       for (final u in selectedUtxos) {
         String? scriptHex = u['scriptPubKey'] as String?;
         // Safety checkpoint: if missing, compute from source address.
         if (scriptHex == null || scriptHex.isEmpty) {
-          final computedScript = S256Signer.scriptFromAddress(fromAddress);
+          final computedScript = S256Signer.scriptFromAddress(u['address'] as String? ?? fromAddress);
           scriptHex = HEX.encode(computedScript);
         }
 
@@ -727,6 +848,7 @@ class WalletService {
             vout: u['vout'] as int,
             scriptPubKey: scriptBytes,
             satoshis: toSats((u['amount'] as num).toDouble()),
+            wif: own == null ? null : keys[scriptHex.toLowerCase()],
           ),
         );
       }
@@ -754,7 +876,7 @@ class WalletService {
           final changeSats = inputSumSats - requestedAmountSats - actualFeeSats;
           if (changeSats > 546) {
             outputs.add(S256TxOutput(
-              scriptPubKey: S256Signer.scriptFromAddress(fromAddress),
+              scriptPubKey: S256Signer.scriptFromAddress(changeTo),
               satoshis: changeSats,
             ));
           }
@@ -781,7 +903,7 @@ class WalletService {
         signedHex = S256Signer.signTransaction(
           inputs: inputs,
           outputs: outputs,
-          wif: privateKeyWif,
+          wif: own == null ? privateKeyWif : null,
         );
       } catch (e) {
         return {'success': false, 'message': 'Signing failed: $e'};
@@ -798,10 +920,12 @@ class WalletService {
         changeSats: isSweep ? 0 : inputSumSats - requestedAmountSats - actualFeeSats,
         inputs: [for (final i in inputs) '${i.txid}:${i.vout}'],
         inputSats: [for (final i in inputs) i.satoshis],
+        inputAddresses: [for (final u in selectedUtxos) u['address'] as String? ?? fromAddress],
+        changeAddress: changeTo,
         createdAt: DateTime.now(),
       );
       return _storeAndBroadcast(
-          paymentChecker(rpcUrl, rpcUser, rpcPassword, payments), payments, payment);
+          paymentChecker(rpcUrl, rpcUser, rpcPassword, payments), payments, payment, own);
     }
 
     return {
@@ -815,42 +939,38 @@ class WalletService {
   // Uses server-side pagination with offset and limit.
   // ---------------------------------------------------------------------------
   Future<Map<String, dynamic>> getTransactions(String address, {int offset = 0, int limit = 10}) async {
-    const String explorerBase = 'https://explorer.sha256coin.eu/api/address';
+    const String explorerBase = '${Config.explorerUrl}/api/address';
     final url = '$explorerBase/$address/txs?offset=$offset&limit=$limit';
 
-    try {
-      final response = await http.get(Uri.parse(url));
-      if (response.statusCode != 200) return {'transactions': [], 'txCount': 0};
+    // Throws when it fails: "could not look" is not "no transactions".
+    final response = await http.get(Uri.parse(url)).timeout(const Duration(seconds: 15));
+    if (response.statusCode != 200) throw const HistoryUnavailable();
 
-      final decoded = jsonDecode(response.body) as Map<String, dynamic>;
-      final txList = decoded['transactions'] as List<dynamic>? ?? [];
-      final txCount = decoded['txCount'] as int? ?? 0;
+    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+    final txList = decoded['transactions'] as List<dynamic>? ?? [];
+    final txCount = decoded['txCount'] as int? ?? 0;
 
-      final parsedTransactions = txList.map((t) {
-        final tx = t as Map<String, dynamic>;
-        final amt = tx['addressAmount'] as Map<String, dynamic>? ?? {};
-        final direction = (amt['direction'] as String?) ?? 'in';
-        final net = (amt['net'] as num?)?.toDouble() ?? 0.0;
-        final confirmations = (tx['confirmations'] as int?) ?? 0;
-        final blocktime = tx['blocktime'] as int? ?? tx['time'] as int?;
-
-        return {
-          'txid': tx['txid'] as String,
-          'amount': net.abs(),
-          'direction': direction == 'out' ? 'sent' : 'received',
-          'confirmations': confirmations,
-          'timestamp': blocktime,
-          'counterparty': null, // explorer doesn't expose counterparty simply
-        };
-      }).toList();
+    final parsedTransactions = txList.map<Map<String, dynamic>>((t) {
+      final tx = t as Map<String, dynamic>;
+      final amt = tx['addressAmount'] as Map<String, dynamic>? ?? {};
+      final direction = (amt['direction'] as String?) ?? 'in';
+      final net = (amt['net'] as num?)?.toDouble() ?? 0.0;
+      final confirmations = (tx['confirmations'] as int?) ?? 0;
+      final blocktime = tx['blocktime'] as int? ?? tx['time'] as int?;
 
       return {
-        'transactions': parsedTransactions,
-        'txCount': txCount,
+        'txid': tx['txid'] as String,
+        'amount': net.abs(),
+        'direction': direction == 'out' ? 'sent' : 'received',
+        'confirmations': confirmations,
+        'timestamp': blocktime,
       };
-    } catch (_) {
-      return {'transactions': [], 'txCount': 0};
-    }
+    }).toList();
+
+    return {
+      'transactions': parsedTransactions,
+      'txCount': txCount,
+    };
   }
 
   // Get network info
@@ -916,6 +1036,7 @@ class WalletService {
     PaymentChecker checker,
     PendingPayments payments,
     PendingPayment payment,
+    WalletAddresses? own,
   ) async {
     bool stored;
     try {
@@ -931,6 +1052,9 @@ class WalletService {
       };
     }
     final result = await checker.send(payment);
+    if (result.status == PaymentStatus.accepted || result.status == PaymentStatus.unknown) {
+      await own?.notePayments([payment]);
+    }
     switch (result.status) {
       case PaymentStatus.accepted:
         return {

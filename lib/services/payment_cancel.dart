@@ -1,5 +1,4 @@
 import 'dart:math';
-import 'dart:typed_data';
 
 import 'pending_payment.dart';
 import 's256_signer.dart';
@@ -40,21 +39,26 @@ class CancelQuote {
   }
 }
 
-/// Signs the transaction that sends the same coins back to the address they
-/// came from.
-PaymentCancel signCancel(PendingPayment payment, CancelQuote quote, String wif) {
-  final script = Uint8List.fromList(S256Signer.scriptFromAddress(payment.owners.first));
+/// Signs the transaction that sends the same coins back to the wallet, to the
+/// address its change was for. [wifOf] gives the key of a wallet address.
+PaymentCancel signCancel(
+    PendingPayment payment, CancelQuote quote, String Function(String address) wifOf) {
   final inputs = [
     for (var i = 0; i < payment.inputs.length; i++)
       S256TxInput(
         txid: payment.inputs[i].split(':')[0],
         vout: int.parse(payment.inputs[i].split(':')[1]),
-        scriptPubKey: script,
+        scriptPubKey: S256Signer.scriptFromAddress(payment.inputAddresses[i]),
         satoshis: payment.inputSats[i],
+        wif: wifOf(payment.inputAddresses[i]),
       ),
   ];
-  final outputs = [S256TxOutput(scriptPubKey: script, satoshis: quote.backSats)];
-  final raw = S256Signer.signTransaction(inputs: inputs, outputs: outputs, wif: wif);
+  wifOf(payment.changeAddress); // the coins must come back to an address of ours
+  final outputs = [
+    S256TxOutput(
+        scriptPubKey: S256Signer.scriptFromAddress(payment.changeAddress), satoshis: quote.backSats),
+  ];
+  final raw = S256Signer.signTransaction(inputs: inputs, outputs: outputs);
   return PaymentCancel(
     txid: S256Signer.transactionId(inputs: inputs, outputs: outputs),
     rawTx: raw,

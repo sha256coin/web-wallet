@@ -195,7 +195,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                             _buildAssetsTab(wallet, provider),
                             AddressBookPanel(onSend: _sendToContact),
                             _buildSendTab(provider),
-                            _buildReceiveTab(wallet),
+                            _buildReceiveTab(provider.receiveAddress ?? wallet.address),
                             _buildSettingsTab(provider),
                           ],
                         ),
@@ -813,19 +813,30 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                 Icon(Icons.receipt_long_rounded,
                     size: 48, color: S256Colors.lineStrong),
                 const SizedBox(height: 12),
-                const Text(
-                  'No transactions yet',
-                  style: TextStyle(color: S256Colors.textLight, fontSize: 15),
+                Text(
+                  provider.historyUnavailable ? 'History unavailable' : 'No transactions yet',
+                  style: const TextStyle(color: S256Colors.textLight, fontSize: 15),
                 ),
                 const SizedBox(height: 4),
-                const Text(
-                  'Your transaction history will appear here.',
-                  style: TextStyle(color: S256Colors.lineStrong, fontSize: 13),
+                Text(
+                  provider.historyUnavailable
+                      ? 'The explorer cannot be reached right now. Your balance does not depend on it.'
+                      : 'Your transaction history will appear here.',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: S256Colors.lineStrong, fontSize: 13),
                 ),
               ],
             ),
           )
         else ...[
+          if (provider.historyUnavailable)
+            const Padding(
+              padding: EdgeInsets.only(bottom: 10),
+              child: Text(
+                'History unavailable right now, showing the last known one.',
+                style: TextStyle(color: S256Colors.accent, fontSize: 12),
+              ),
+            ),
           ...provider.visibleTransactions
               .map((tx) => _buildTransactionCard(tx)),
           if (provider.hasMoreTransactions)
@@ -876,9 +887,11 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
         : isSent
             ? Icons.arrow_upward_rounded
             : Icons.arrow_downward_rounded;
-    final String dirLabel = isSelf ? 'Self' : isSent ? 'Sent' : 'Received';
+    final String dirLabel = isSelf ? 'Moved within your wallet' : isSent ? 'Sent' : 'Received';
     final String amountStr =
-        '${isSent ? '-' : '+'}${tx.amount.toStringAsFixed(3)} S256';
+        isSelf
+            ? 'Fee ${tx.amount.toStringAsFixed(8)} S256'
+            : '${isSent ? '-' : '+'}${tx.amount.toStringAsFixed(3)} S256';
 
     // Relative timestamp
     String timeLabel = 'Pending';
@@ -930,7 +943,10 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 2,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         Text(
                           dirLabel,
@@ -940,7 +956,6 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                             fontSize: 14,
                           ),
                         ),
-                        const SizedBox(width: 8),
                         _buildTxBadge(tx),
                       ],
                     ),
@@ -971,6 +986,13 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                         ),
                       ],
                     ),
+                    if (tx.backToWallet > 0) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        '${tx.backToWallet.toStringAsFixed(3)} S256 back to your wallet',
+                        style: const TextStyle(fontSize: 11, color: S256Colors.textLight),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -2061,6 +2083,12 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
         }
       }
       return -1;
+    }
+
+    // A seed phrase wallet empties the addresses it pays from.
+    final byAddress = provider.inputsForPayment(enteredAmount);
+    if (byAddress != null) {
+      return (fee: feeForInputs(byAddress), inputCount: byAddress, amountAware: true);
     }
 
     var guessInputs = 1;
@@ -3275,6 +3303,14 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                 )
               : const SizedBox(key: ValueKey('empty')),
         ),
+        if (provider.addressesLeftBehindCount > 0)
+          const Padding(
+            padding: EdgeInsets.only(bottom: 8),
+            child: Text(
+              'The address you are paying from keeps some coins. For more privacy, select all of its coins.',
+              style: TextStyle(color: S256Colors.textLight, fontSize: 12),
+            ),
+          ),
 
         // Column headers
         Container(
@@ -3736,7 +3772,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
     );
   }
 
-  Widget _buildReceiveTab(WalletModel wallet) {
+  Widget _buildReceiveTab(String address) {
     final amountText = _requestAmountController.text.trim();
     final amountSats = amountText.isEmpty ? null : PaymentRequest.parseAmount(amountText);
     final amountInvalid = amountText.isNotEmpty && amountSats == null;
@@ -3744,7 +3780,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
     // Same QR content as the Android wallet: the plain address, or a
     // sha256coin: URI when an amount or note is requested.
     final request = PaymentRequest(
-      address: wallet.address,
+      address: address,
       amountSats: amountSats,
       message: note.isEmpty ? null : note,
     );
@@ -3767,7 +3803,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                   borderRadius: S256Theme.borderRadius,
                 ),
                 child: QrCodeView(
-                  data: isRequest ? request.toUri() : wallet.address,
+                  data: isRequest ? request.toUri() : address,
                   size: 260,
                 ),
               ),
@@ -3789,13 +3825,13 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                   border: Border.all(color: S256Colors.line),
                 ),
                 child: SelectableText(
-                  wallet.address,
+                  address,
                   style: const TextStyle(fontFamily: S256Theme.mono, fontSize: 16),
                 ),
               ),
               const SizedBox(height: 12),
               TextButton.icon(
-                onPressed: () => _copyToClipboard(wallet.address, 'Address copied to clipboard'),
+                onPressed: () => _copyToClipboard(address, 'Address copied to clipboard'),
                 icon: const Icon(Icons.copy_rounded),
                 label: const Text('Copy Address'),
               ),

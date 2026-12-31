@@ -4,7 +4,8 @@ class Config {
   static const String appVersion = '3.2.0';
 
   // S256 price (the explorer reads it from LiveCoinWatch with its own API key)
-  static const String explorerUrl = 'https://explorer.sha256coin.eu';
+  static const String explorerUrl =
+      String.fromEnvironment('EXPLORER_URL', defaultValue: 'https://explorer.sha256coin.eu');
   static const String priceEndpoint = '/api/price';
 
   // Only to move a wallet remembered by 3.1.x (locked with this built-in key,

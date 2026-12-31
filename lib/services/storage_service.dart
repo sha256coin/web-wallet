@@ -1,5 +1,6 @@
 import 'package:web/web.dart' as web;
 
+import 'hd_addresses.dart';
 import 'pending_payment.dart';
 import 'session_vault.dart';
 
@@ -64,6 +65,9 @@ class StorageService implements VaultStore {
 
   String? loadAddressBook() => read(_addressBookKey);
 
+  /// Which addresses the wallets of this browser have used: numbers only.
+  AddressMemory get usedAddresses => _BrowserAddressMemory(this);
+
   /// Payments with an unknown status: signed transactions, no keys.
   PendingPaymentStore get pendingPayments => _BrowserPaymentStore(this);
 }
@@ -84,4 +88,16 @@ class _BrowserPaymentStore implements PendingPaymentStore {
     _storage.write(StorageService._pendingPaymentsKey, json);
     return _storage.read(StorageService._pendingPaymentsKey) == json;
   }
+}
+
+class _BrowserAddressMemory implements AddressMemory {
+  static const String _key = 's256_used_addresses_v1';
+  final StorageService _storage;
+  _BrowserAddressMemory(this._storage);
+
+  @override
+  Future<String?> read() async => _storage.read(_key);
+
+  @override
+  Future<void> write(String json) async => _storage.write(_key, json);
 }

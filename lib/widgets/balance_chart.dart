@@ -46,7 +46,7 @@ class BalanceHistory {
       final change = switch (tx.direction) {
         TxDirection.received => tx.amount,
         TxDirection.sent => -tx.amount,
-        TxDirection.selfTransfer => 0.0,
+        TxDirection.selfTransfer => -tx.amount, // the fee
       };
       newestFirstPoints.add(BalancePoint(time: tx.timestamp, balance: math.max(0, after), change: change));
       after = double.parse((after - change).toStringAsFixed(8));

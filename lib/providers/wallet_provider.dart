@@ -2,6 +2,8 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import '../models/wallet_model.dart';
 import '../models/transaction_model.dart';
+import '../services/coin_choice.dart';
+import '../services/hd_addresses.dart';
 import '../services/payment_cancel.dart';
 import '../services/pending_payment.dart';
 import '../services/rpc_errors.dart';
@@ -35,6 +37,75 @@ class WalletProvider with ChangeNotifier {
   Timer? _paymentTimer;
 
   WalletModel? _wallet;
+
+  // The addresses of a seed phrase wallet. Null for a wallet with one address.
+  WalletAddresses? _own;
+  String? _ownKey;
+  Future<WalletAddresses?>? _opening;
+
+  Future<WalletAddresses?> _openAddresses(String address, String? mnemonic) {
+    final key = '$address $mnemonic';
+    if (_ownKey == key) return _opening!;
+    _closeAddresses();
+    _ownKey = key;
+    return _opening = WalletAddresses.open(
+      mnemonic: mnemonic,
+      mainAddress: address,
+      memory: _storage.usedAddresses,
+      explorerUrl: Config.explorerUrl,
+    ).then((own) {
+      if (_ownKey == key) _own = own;
+      return own;
+    });
+  }
+
+  void _closeAddresses() {
+    _own = null;
+    _ownKey = null;
+    _opening = null;
+  }
+
+  Future<WalletAddresses?> _addresses() async {
+    final w = _wallet;
+    return w == null ? null : _openAddresses(w.address, w.mnemonic);
+  }
+
+  /// The address to give to others. The wallet itself is still known by its
+  /// first address, [WalletModel.address].
+  String? get receiveAddress => _own?.receiveAddress ?? _wallet?.address;
+
+  /// Whether [address] belongs to this wallet.
+  bool isOwnAddress(String address) =>
+      address == _wallet?.address || _own?.ofAddress(address) != null;
+
+  /// Coin control: addresses that keep coins although they pay.
+  int get addressesLeftBehindCount =>
+      _own == null ? 0 : addressesLeftBehind(_availableUtxos, _selectedUtxoKeys);
+
+  /// How many coins a payment takes, or null when the wallet has one address
+  /// or cannot pay it.
+  int? inputsForPayment(double amount) => _own == null
+      ? null
+      : chooseCoins(
+          _availableUtxos.where(WalletService.isSpendable).toList(),
+          amountSats: (amount * 1e8).round(),
+          feeFor: (n) => (_feeRate * (11 + n * 68 + 62) / 1000 * 1e8).round(),
+          feeOk: (_) => true,
+        )?.length;
+
+  /// The key of an address of this wallet.
+  Future<String Function(String)> _walletKeys() async {
+    final own = await _addresses();
+    await own?.searched(); // derives them
+    final main = _wallet!;
+    return (address) {
+      if (address == main.address) return main.privateKey;
+      final a = own?.ofAddress(address);
+      if (a == null) throw StateError('not an address of this wallet');
+      return own!.wifOf(a);
+    };
+  }
+
   bool _isLoading = false;
   String _message = '';
   final Set<String> _localPendingTxs = {};
@@ -42,6 +113,7 @@ class WalletProvider with ChangeNotifier {
   List<TransactionModel> _transactions = [];
   bool _isLoadingTxs = false;
   int _txCount = 0;
+  bool _historyUnavailable = false;
   // A remembered wallet waits behind its password (start screen).
   bool _hasLockedWallet = false;
   // A wallet remembered by 3.1.x was opened with the old built-in key and
@@ -83,6 +155,9 @@ class WalletProvider with ChangeNotifier {
   List<TransactionModel> get visibleTransactions => _transactions;
   bool get hasMoreTransactions => _transactions.length < _txCount;
   bool get isLoadingTxs => _isLoadingTxs;
+
+  /// The explorer could not be asked. The balance does not depend on it.
+  bool get historyUnavailable => _historyUnavailable;
   // Coin control state
   List<Map<String, dynamic>> _availableUtxos = [];
   Set<String> _selectedUtxoKeys = {}; // "txid:vout"
@@ -237,39 +312,62 @@ class WalletProvider with ChangeNotifier {
     notifyListeners();
 
     try {
-      final data = await _walletService.getTransactions(
-        _wallet!.address,
-        offset: _transactions.length,
-        limit: 10,
-      );
-
-      final rawList = data['transactions'] as List<Map<String, dynamic>>? ?? [];
-      
-      final newTxs = rawList.map((m) {
-        final dir = m['direction'] as String;
-        return TransactionModel(
-          txid: m['txid'] as String,
-          amount: (m['amount'] as num).toDouble(),
-          direction: dir == 'sent'
-              ? TxDirection.sent
-              : dir == 'self'
-                  ? TxDirection.selfTransfer
-                  : TxDirection.received,
-          confirmations: m['confirmations'] as int,
-          timestamp: m['timestamp'] != null
-              ? DateTime.fromMillisecondsSinceEpoch(
-                  (m['timestamp'] as int) * 1000)
-              : null,
-          counterpartyAddress: m['counterparty'] as String?,
-        );
-      }).toList();
-
-      _transactions.addAll(newTxs);
+      final page = await _historyPage(_transactions.length);
+      final known = {for (final t in _transactions) t.txid};
+      _txCount = page.total;
+      _transactions.addAll(page.list.where((t) => !known.contains(t.txid)));
+      _historyUnavailable = false;
     } catch (_) {
+      _historyUnavailable = true;
     } finally {
       _isLoadingTxs = false;
       notifyListeners();
     }
+  }
+
+  /// Ten transactions, newest first, over all addresses of the wallet.
+  Future<({List<TransactionModel> list, int total})> _historyPage(int offset) async {
+    final own = await _addresses();
+    if (own != null) {
+      final page = await own.history(offset: offset, limit: 10);
+      return (
+        total: page.total,
+        list: [
+          for (final e in page.entries)
+            TransactionModel(
+              txid: e.txid,
+              amount: e.netSats.abs() / 1e8,
+              direction: e.moved
+                  ? TxDirection.selfTransfer
+                  : e.netSats < 0
+                      ? TxDirection.sent
+                      : TxDirection.received,
+              confirmations: e.confirmations,
+              timestamp: e.timestamp > 0
+                  ? DateTime.fromMillisecondsSinceEpoch(e.timestamp * 1000)
+                  : null,
+              backToWallet: e.backSats / 1e8,
+            ),
+        ],
+      );
+    }
+    final data =
+        await _walletService.getTransactions(_wallet!.address, offset: offset, limit: 10);
+    return (
+      total: data['txCount'] as int,
+      list: [
+        for (final m in data['transactions'] as List<Map<String, dynamic>>)
+          TransactionModel(
+            txid: m['txid'] as String,
+            amount: (m['amount'] as num).toDouble(),
+            direction: m['direction'] == 'sent' ? TxDirection.sent : TxDirection.received,
+            confirmations: m['confirmations'] as int,
+            timestamp: m['timestamp'] != null
+                ? DateTime.fromMillisecondsSinceEpoch((m['timestamp'] as int) * 1000)
+                : null,
+          ),
+      ],
+    );
   }
 
   WalletProvider() {
@@ -349,6 +447,7 @@ class WalletProvider with ChangeNotifier {
         final walletData = await _walletService.getWalletFromMnemonic(value);
         if (walletData == null) return false;
 
+        await _openAddresses(walletData['address']!, walletData['mnemonic']);
         _wallet = WalletModel(
           address: walletData['address']!,
           privateKey: walletData['privateKey']!,
@@ -505,8 +604,10 @@ class WalletProvider with ChangeNotifier {
   }
 
   /// Private helper to fetch UTXOs and calculate balances, reducing code duplication
-  Future<Map<String, dynamic>> _fetchAndPopulateWalletBalances(String address) async {
-    final utxos = await _walletService.getUtxos(_rpcUrl, _rpcUser, _rpcPassword, address);
+  Future<Map<String, dynamic>> _fetchAndPopulateWalletBalances(
+      String address, WalletAddresses? own) async {
+    final utxos =
+        await _walletService.getUtxos(_rpcUrl, _rpcUser, _rpcPassword, address, own: own);
     return {
       'balance': _walletService.calculateBalance(utxos),
       'immatureBalance': _walletService.calculateImmatureBalance(utxos),
@@ -524,7 +625,7 @@ class WalletProvider with ChangeNotifier {
       final epoch = _endpointEpoch;
       final address = _wallet!.address;
       try {
-        final fresh = await _fetchAndPopulateWalletBalances(address);
+        final fresh = await _fetchAndPopulateWalletBalances(address, await _addresses());
         if (epoch != _endpointEpoch || _wallet?.address != address) return false;
 
         final hasMempoolActivity = fresh['isPending'] as bool;
@@ -564,6 +665,7 @@ class WalletProvider with ChangeNotifier {
     final address = _wallet?.address;
     if (address == null) return;
     final list = await _payments.forAddress(address);
+    await (await _addresses())?.notePayments(list);
     if (_wallet?.address != address) return;
     _unknownPayments = list.where((p) => p.isOpen).toList();
     _watchedPayments = list.where((p) => !p.isOpen).toList();
@@ -611,13 +713,13 @@ class WalletProvider with ChangeNotifier {
   /// Tries to send the coins of [p] back to this wallet instead.
   Future<void> cancelPayment(PendingPayment p, CancelQuote quote) async {
     if (!canCancel(p) || quote.problem != null) return;
-    final wif = _wallet!.privateKey;
+    final wifOf = await _walletKeys();
     // The timer may just be checking; the tap must not get lost.
     while (_isCheckingPayments) {
       await Future.delayed(const Duration(milliseconds: 100));
     }
     await _settlePayments((checker, q) =>
-        q.txid == p.txid ? checker.cancel(q, signCancel(q, quote, wif)) : checker.check(q));
+        q.txid == p.txid ? checker.cancel(q, signCancel(q, quote, wifOf)) : checker.check(q));
   }
 
   /// The user has read that a reorganisation changed the outcome.
@@ -691,30 +793,14 @@ class WalletProvider with ChangeNotifier {
       notifyListeners();
 
       try {
-        final data = await _walletService.getTransactions(_wallet!.address, offset: 0, limit: 10);
-        final rawList = data['transactions'] as List<Map<String, dynamic>>? ?? [];
-        _txCount = data['txCount'] as int? ?? 0;
-
-        _transactions = rawList.map((m) {
-          final dir = m['direction'] as String;
-          return TransactionModel(
-            txid: m['txid'] as String,
-            amount: (m['amount'] as num).toDouble(),
-            direction: dir == 'sent'
-                ? TxDirection.sent
-                : dir == 'self'
-                    ? TxDirection.selfTransfer
-                    : TxDirection.received,
-            confirmations: m['confirmations'] as int,
-            timestamp: m['timestamp'] != null
-                ? DateTime.fromMillisecondsSinceEpoch(
-                    (m['timestamp'] as int) * 1000)
-                : null,
-            counterpartyAddress: m['counterparty'] as String?,
-          );
-        }).toList();
+        final address = _wallet!.address;
+        final page = await _historyPage(0);
+        if (_wallet?.address != address) return;
+        _txCount = page.total;
+        _transactions = page.list;
+        _historyUnavailable = false;
       } catch (_) {
-        // silently ignore — history is non-critical
+        _historyUnavailable = true; // what is on screen stays
       } finally {
         _isLoadingTxs = false;
         notifyListeners();
@@ -778,6 +864,7 @@ class WalletProvider with ChangeNotifier {
                 _rpcUser,
                 _rpcPassword,
                 _wallet!.address,
+                own: await _addresses(),
               ))
                 .where(WalletService.isSpendable)
                 .toList();
@@ -848,6 +935,7 @@ class WalletProvider with ChangeNotifier {
           preSelectedUtxos: _selectedUtxoKeys.isNotEmpty ? selectedUtxoList : null,
           message: message,
           payments: _payments,
+          own: await _addresses(),
         );
       } catch (e) {
         _isLoading = false;
@@ -902,6 +990,7 @@ class WalletProvider with ChangeNotifier {
               _rpcUser,
               _rpcPassword,
               _wallet!.address,
+              own: await _addresses(),
             ))
               .where(WalletService.isSpendable)
               .toList();
@@ -1066,6 +1155,7 @@ class WalletProvider with ChangeNotifier {
             manualFeeRateCoinPerKb: manualFeeRateCoinPerKb,
             preSelectedUtxos: chunk,
             payments: _payments,
+            own: await _addresses(),
           );
         } catch (e) {
           // Before the broadcast, so this batch did not go out.
@@ -1127,6 +1217,7 @@ class WalletProvider with ChangeNotifier {
       try {
         final all = await _walletService.getUtxos(
           _rpcUrl, _rpcUser, _rpcPassword, _wallet!.address,
+          own: await _addresses(),
         );
         if (epoch != _endpointEpoch) return;
         _availableUtxos = all
@@ -1205,6 +1296,8 @@ class WalletProvider with ChangeNotifier {
     /// screen's back arrow), leaving a remembered wallet behind its password.
     void logout({bool forgetRemembered = true}) {
       _wallet = null;
+      _closeAddresses();
+      _historyUnavailable = false;
       _unknownPayments = [];
       _watchedPayments = [];
       _paymentTimer?.cancel();
@@ -1267,7 +1360,8 @@ class WalletProvider with ChangeNotifier {
         Map<String, dynamic>? walletBalances;
         String? balanceError;
         try {
-          walletBalances = await _fetchAndPopulateWalletBalances(address);
+          walletBalances = await _fetchAndPopulateWalletBalances(
+              address, await _openAddresses(address, walletData['mnemonic']));
         } catch (e) {
           balanceError =
               '⚠️ Could not refresh, balance unavailable. ${friendlyError(e)}';
@@ -1352,7 +1446,7 @@ class WalletProvider with ChangeNotifier {
         Map<String, dynamic>? walletBalances;
         String? balanceError;
         try {
-          walletBalances = await _fetchAndPopulateWalletBalances(address);
+          walletBalances = await _fetchAndPopulateWalletBalances(address, null);
         } catch (e) {
           balanceError =
               '⚠️ Could not refresh, balance unavailable. ${friendlyError(e)}';

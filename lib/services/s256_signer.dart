@@ -12,6 +12,10 @@ import 'ecdsa_sign.dart';
     final int vout;
     final Uint8List scriptPubKey;
     final int satoshis;
+
+    /// Key of the address the coin is on. Without one, the key given to
+    /// [S256Signer.signTransaction] is used.
+    final String? wif;
     Uint8List? scriptSig;
     List<Uint8List>? witness; 
     int sequence;
@@ -21,6 +25,7 @@ import 'ecdsa_sign.dart';
       required this.vout,
       required this.scriptPubKey,
       required this.satoshis,
+      this.wif,
       this.scriptSig,
       this.witness,
       this.sequence = 0xffffffff,
@@ -47,22 +52,24 @@ import 'ecdsa_sign.dart';
     static String signTransaction({
       required List<S256TxInput> inputs,
       required List<S256TxOutput> outputs,
-      required String wif,
+      String? wif,
     }) {
-      // 1. Decode WIF directly to raw bytes
-      final Uint8List privKeyBytes = _decodeWifToBytes(wif);
-      
-      // 2. Derive public key safely using working BIP32 web bindings
-      final node = bip32.BIP32.fromPrivateKey(privKeyBytes, Uint8List(32));
-      final Uint8List pubKey = node.publicKey;
+      final keys = <String?, ({Uint8List private, Uint8List public, String script})>{};
+      for (final input in inputs) {
+        final key = keys[input.wif ?? wif] ??= _keyOf(input.wif ?? wif);
+        // A signature by another key would only be refused by the network.
+        if (HEX.encode(input.scriptPubKey) != key.script) {
+          throw Exception('the key does not belong to the address of input ${input.txid}:${input.vout}');
+        }
+      }
 
-      // 3. Precompute SegWit fragments
       final Uint8List hashPrevouts = _getHashPrevouts(inputs);
       final Uint8List hashSequence = _getHashSequence(inputs);
       final Uint8List hashOutputs = _getHashOutputs(outputs);
 
       // 4. Sign each input
       for (int i = 0; i < inputs.length; i++) {
+        final key = keys[inputs[i].wif ?? wif]!;
         final Uint8List preimage = _buildSegWitPreimage(
           inputs: inputs,
           outputs: outputs,
@@ -75,7 +82,7 @@ import 'ecdsa_sign.dart';
         
         final Uint8List txHash = _doubleSha256(preimage);
         
-        final Uint8List rawSig = ecdsaSign(txHash, privKeyBytes);
+        final Uint8List rawSig = ecdsaSign(txHash, key.private);
         final Uint8List derSig = _normalizeToDer(rawSig);
         
         final Uint8List sigWithHashType = Uint8List(derSig.length + 1);
@@ -83,10 +90,21 @@ import 'ecdsa_sign.dart';
         sigWithHashType[derSig.length] = SIGHASH_ALL;
 
         inputs[i].scriptSig = Uint8List(0); 
-        inputs[i].witness = [sigWithHashType, pubKey];
+        inputs[i].witness = [sigWithHashType, key.public];
       }
 
       return HEX.encode(_serializeTransaction(inputs, outputs, withWitness: true));
+    }
+
+    static ({Uint8List private, Uint8List public, String script}) _keyOf(String? wif) {
+      if (wif == null) throw Exception('no key for an input');
+      final private = _decodeWifToBytes(wif);
+      final node = bip32.BIP32.fromPrivateKey(private, Uint8List(32));
+      return (
+        private: private,
+        public: node.publicKey,
+        script: HEX.encode([0x00, 0x14, ...node.identifier]),
+      );
     }
 
     /// The transaction id: known before broadcasting, and not changed by the
@@ -446,4 +464,4 @@ import 'ecdsa_sign.dart';
     }
 
     Uint8List toBytes() => Uint8List.fromList(_bytes);
-  }
+  }

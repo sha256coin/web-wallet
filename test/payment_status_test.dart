@@ -241,7 +241,7 @@ void main() {
     Future<PaymentResult> cancel() async {
       final quote = await online(() => service.cancelQuote(url, '', '', lost));
       expect(quote.problem, isNull);
-      return online(() => checker().cancel(lost, signCancel(lost, quote, wallet['privateKey']!)));
+      return online(() => checker().cancel(lost, signCancel(lost, quote, (_) => wallet['privateKey']!)));
     }
 
     test('the same coins, back to the own address, one output', () async {

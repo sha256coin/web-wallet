@@ -36,6 +36,12 @@ class PendingPayment {
 
   /// What each of those coins is worth.
   final List<int> inputSats;
+
+  /// The wallet address each of those coins was on.
+  final List<String> inputAddresses;
+
+  /// Where the change went, and where the coins go when it is cancelled.
+  final String changeAddress;
   final DateTime createdAt;
 
   /// Block height at which one of the coins was first seen spent by another
@@ -56,7 +62,7 @@ class PendingPayment {
   /// reorganisation, until the user has read it.
   final Outcome told;
 
-  const PendingPayment({
+  PendingPayment({
     required this.txid,
     required this.rawTx,
     required this.owners,
@@ -66,13 +72,16 @@ class PendingPayment {
     required this.changeSats,
     required this.inputs,
     required this.inputSats,
+    List<String>? inputAddresses,
+    String? changeAddress,
     required this.createdAt,
     this.conflictHeight,
     this.cancel,
     this.outcome = Outcome.open,
     this.confirmations = 0,
     this.told = Outcome.open,
-  });
+  })  : inputAddresses = inputAddresses ?? List.filled(inputs.length, owners.first),
+        changeAddress = changeAddress ?? owners.first;
 
   /// Nobody knows yet whether it goes through: new payments wait.
   bool get isOpen => outcome == Outcome.open;
@@ -103,6 +112,8 @@ class PendingPayment {
         changeSats: changeSats,
         inputs: inputs,
         inputSats: inputSats,
+        inputAddresses: inputAddresses,
+        changeAddress: changeAddress,
         createdAt: createdAt,
         conflictHeight: height,
         cancel: c,
@@ -121,6 +132,8 @@ class PendingPayment {
         'changeSats': changeSats,
         'inputs': inputs,
         'inputSats': inputSats,
+        'inputAddresses': inputAddresses,
+        'changeAddress': changeAddress,
         'createdAt': createdAt.millisecondsSinceEpoch,
         if (conflictHeight != null) 'conflictHeight': conflictHeight,
         if (cancel != null)
@@ -140,6 +153,8 @@ class PendingPayment {
         changeSats: j['changeSats'] as int,
         inputs: (j['inputs'] as List).cast<String>(),
         inputSats: (j['inputSats'] as List).cast<int>(),
+        inputAddresses: (j['inputAddresses'] as List?)?.cast<String>(),
+        changeAddress: j['changeAddress'] as String?,
         createdAt: DateTime.fromMillisecondsSinceEpoch(j['createdAt'] as int),
         conflictHeight: j['conflictHeight'] as int?,
         cancel: switch (j['cancel']) {
