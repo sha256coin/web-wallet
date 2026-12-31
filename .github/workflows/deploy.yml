@@ -48,8 +48,13 @@ jobs:
         run: |
           jq -n --arg s "$SESSION_ENCRYPTION_SECRET_HEX" '{SESSION_ENCRYPTION_SECRET_HEX: $s}' > dart_defines.json
 
+      # The switch for new addresses: "false" shows and uses only the first
+      # address. build.sh prints it, and stops the deploy when it is missing or
+      # anything but true or false.
       - name: Build web
-        run: flutter build web --release --base-href "/web-wallet/" --dart-define-from-file=dart_defines.json
+        env:
+          NEW_ADDRESSES: "false"
+        run: bash build.sh
 
       # The deploy key on the VPS is limited to rsync inside /home/janos/web-wallet
       # (rrsync), so the remote path is relative to that folder.

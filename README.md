@@ -86,8 +86,10 @@ flutter run -d web-server --web-port 8080
 ## Build for Deployment
 
 ```bash
-flutter build web --release --base-href "/web-wallet/"
+NEW_ADDRESSES=false bash build.sh
 ```
+
+`NEW_ADDRESSES` has no default. `false`: the wallet shows and uses only its first address, but still finds and spends coins on the others. `true`: seed phrase wallets use new addresses. The deploy takes the value from `.github/workflows/deploy.yml` and stops when it is missing.
 
 ## Trust model
 
