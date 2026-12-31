@@ -20,6 +20,13 @@ import '../services/fee_guard.dart';
 import 'seed_phrase.dart';
 
 class WalletService {
+  // Confirmed coins that a pending payment spends, by wallet address.
+  final Map<String, double> _beingSpent = {};
+
+  /// Not part of any balance, but the confirmed history still counts them: the
+  /// balance chart starts from both. As of the last [getUtxos].
+  double coinsBeingSpent(String address) => _beingSpent[address] ?? 0;
+
   /// Mining rewards can be spent from this many confirmations, the same
   /// moment as in the S256 Core wallet.
   static const int coinbaseSpendableAt = 201;
@@ -420,6 +427,8 @@ class WalletService {
         finalUtxos.add(utxo);
       }
     }
+    _beingSpent[address] = _sum(confirmedUtxos.where(
+        (u) => spentInMempool.contains('${u['txid']}:${u['vout']}')));
     finalUtxos.addAll(incomingFromMempool);
     own?.noteCoins(finalUtxos);
 

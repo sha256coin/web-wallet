@@ -186,6 +186,21 @@ void main() {
       expect(own.receiveAddress, receive(1));
     });
 
+    test('coins of a pending payment: in no balance, but known for the chart', () async {
+      final coin = chain.fund(main, 1);
+      chain.fund(change(0), 2);
+      final own = await start();
+      expect(await balance(own), 3);
+      expect(service.coinsBeingSpent(main), 0);
+      chain.spend(coin, other, confirmed: false);
+      expect(await balance(own), 2);
+      expect(service.coinsBeingSpent(main), 1);
+      expect(service.coinsBeingSpent(other), 0);
+      chain.mine();
+      expect(await balance(own), 2);
+      expect(service.coinsBeingSpent(main), 0);
+    });
+
     test('history unavailable: the last shown one stays, also after a restart', () async {
       final c = chain.fund(main, 1);
       chain.spend(c, other);

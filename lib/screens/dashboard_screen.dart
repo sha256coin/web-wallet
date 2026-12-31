@@ -594,7 +594,9 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
           Builder(builder: (_) {
             final history = BalanceHistory.fromTransactions(
               provider.transactions,
-              confirmedBalance: wallet.balance + wallet.immatureBalance,
+              confirmedBalance: wallet.balance +
+                  wallet.immatureBalance +
+                  provider.walletService.coinsBeingSpent(wallet.address),
               totalBalance: wallet.totalBalance,
             );
             if (history.isEmpty || !wallet.balanceKnown) return const SizedBox(height: 20);
