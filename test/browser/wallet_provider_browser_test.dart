@@ -11,6 +11,8 @@ import 'package:s256_web_wallet/providers/wallet_provider.dart';
 import 'package:s256_web_wallet/services/s256_signer.dart';
 import 'package:s256_web_wallet/services/wallet_service.dart';
 
+import 'package:s256_web_wallet/services/session_vault.dart';
+
 import '../helpers/fake_node.dart';
 
 // The web wallet as the screens see it, with the browser's real storage. A
@@ -198,6 +200,40 @@ void main() {
       expect(p.wallet!.privateKey, wif);
       expect(node.received, isEmpty);
     });
+
+    for (final full in [false, true]) {
+      test('remembered: the new seed ${full ? 'is not kept, Remember goes off and says so' : 'takes the place of the old key'}',
+          () async {
+        node = FakeNode(); // no coins, nothing to send
+        final storage = web.window.localStorage;
+        final p = await openTab();
+        await p.enableRemember('a long password');
+        final copy = storage.getItem(SessionVault.storageKey);
+        var filler = full ? 'x' * (1 << 20) : '';
+        for (var i = 0; filler.isNotEmpty; i++) {
+          try {
+            storage.setItem('filler$i', filler);
+          } catch (_) {
+            filler = filler.substring(0, filler.length ~/ 2);
+          }
+        }
+        expect(await online(() => p.migrateToSeed(oldKeySaved: true)), isTrue, reason: p.message);
+        for (var i = 0; i < 40 && p.rememberFailed != full; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        expect(p.rememberFailed, full);
+        expect(p.rememberSessionEnabled, !full);
+        if (full) {
+          expect(storage.getItem(SessionVault.storageKey), copy);
+        } else {
+          final next = WalletProvider();
+          open.add(next);
+          final r = await online(() => next.unlockRememberedWallet('a long password'));
+          expect((r as Unlocked).value, p.wallet!.mnemonic);
+        }
+      });
+    }
 
     test('balance not readable: nothing changes', () async {
       final p = await openTab();

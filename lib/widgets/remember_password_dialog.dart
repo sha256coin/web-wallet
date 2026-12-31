@@ -4,25 +4,34 @@ import 'package:provider/provider.dart';
 import '../providers/wallet_provider.dart';
 import '../services/session_vault.dart';
 import '../theme/s256_theme.dart';
+import 'replace_remembered_dialog.dart';
 
 /// Asks for the password that locks the remembered wallet, then turns
 /// "Remember" on. Returns true when it was turned on.
 ///
 /// [moving] is for a wallet remembered by 3.1.x: the dialog cannot be
 /// dismissed, and its second button turns "Remember" off instead.
+///
+/// When another copy would be replaced, the user is asked first.
 Future<bool> showRememberPasswordDialog(BuildContext context, {bool moving = false}) async {
+  final provider = context.read<WalletProvider>();
+  final replacing = provider.otherRememberedCopy;
+  if (replacing != null) {
+    if (!await confirmReplaceRemembered(context, provider.remembered) || !context.mounted) return false;
+  }
   final result = await showDialog<bool>(
     context: context,
     barrierDismissible: !moving,
-    builder: (_) => _RememberPasswordDialog(moving: moving),
+    builder: (_) => _RememberPasswordDialog(moving: moving, replacing: replacing),
   );
   return result ?? false;
 }
 
 class _RememberPasswordDialog extends StatefulWidget {
   final bool moving;
+  final String? replacing;
 
-  const _RememberPasswordDialog({required this.moving});
+  const _RememberPasswordDialog({required this.moving, this.replacing});
 
   @override
   State<_RememberPasswordDialog> createState() => _RememberPasswordDialogState();
@@ -57,13 +66,19 @@ class _RememberPasswordDialogState extends State<_RememberPasswordDialog> {
       _error = null;
     });
     try {
-      await context.read<WalletProvider>().enableRemember(p);
+      await context.read<WalletProvider>().enableRemember(p, replacing: widget.replacing);
       if (mounted) Navigator.pop(context, true);
-    } catch (_) {
+    } catch (e) {
       if (mounted) {
         setState(() {
           _busy = false;
-          _error = 'This browser could not lock the wallet. "Remember" stays off.';
+          _error = switch (e) {
+            NotSaved() => 'The wallet was not saved: the storage of this browser may be full or blocked. '
+                '"Remember" stays off.',
+            CopyExists() => 'Another tab has just saved a wallet in this browser. Nothing was replaced, and '
+                '"Remember" stays off here.',
+            _ => 'This browser could not lock the wallet. "Remember" stays off.',
+          };
         });
       }
     }

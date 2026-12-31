@@ -10,6 +10,7 @@ import '../widgets/custom_endpoint_badge.dart';
 import '../widgets/footer_widget.dart';
 import '../widgets/rpc_endpoint_dialog.dart';
 import '../widgets/unlock_card.dart';
+import '../widgets/unreadable_card.dart';
 
 class WelcomeScreen extends StatefulWidget {
   const WelcomeScreen({super.key});
@@ -68,7 +69,8 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
   @override
   Widget build(BuildContext context) {
     final canProceed = !_agreementGateEnabled || _hasAgreed;
-    final locked = context.watch<WalletProvider>().hasLockedWallet;
+    final wallet = context.watch<WalletProvider>();
+    final locked = wallet.hasLockedWallet;
 
     return Scaffold(
       body: GridBackground(
@@ -91,6 +93,10 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                             children: [
                               if (locked) ...[
                                 const UnlockCard(),
+                                const SizedBox(height: 24),
+                              ],
+                              if (wallet.hasUnreadableWallet) ...[
+                                UnreadableCard(onRestore: _openSetup),
                                 const SizedBox(height: 24),
                               ],
                               if (context.watch<PaymentLinkInbox>().hasPending) ...[

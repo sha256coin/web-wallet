@@ -4,15 +4,60 @@
 // test checks the real Web Crypto cipher.
 import 'dart:convert';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:s256_web_wallet/services/session_vault.dart';
 
 import 'helpers/reference_vault_cipher.dart';
+import 'helpers/session_vault_3_2_0.dart' as live;
 
 const seed =
     'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 const secret = '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff';
+
+/// The storage of the browser when it is full, or keeps something else.
+class BadStore extends MemoryStore {
+  bool full = false, garbles = false;
+  @override
+  void write(String key, String value) {
+    if (!full) super.write(key, garbles ? value.substring(1) : value);
+  }
+}
+
+class BadCipher extends ReferenceVaultCipher {
+  bool noKeys = false, noOpen = false;
+  void Function()? whileOpening; // another tab
+  @override
+  Future<Object> deriveKey(String password, Uint8List salt, int iterations) =>
+      noKeys ? throw StateError('no Web Crypto') : super.deriveKey(password, salt, iterations);
+  @override
+  Future<Uint8List?> open(Object key, Uint8List nonce, Uint8List ciphertext) {
+    whileOpening?.call();
+    return noOpen ? throw StateError('out of memory') : super.open(key, nonce, ciphertext);
+  }
+}
+
+class LiveCipher implements live.VaultCipher {
+  final _c = ReferenceVaultCipher();
+  @override
+  Future<Object> deriveKey(String password, Uint8List salt, int iterations) => _c.deriveKey(password, salt, iterations);
+  @override
+  Future<Uint8List> seal(Object key, Uint8List nonce, Uint8List plaintext) => _c.seal(key, nonce, plaintext);
+  @override
+  Future<Uint8List?> open(Object key, Uint8List nonce, Uint8List ciphertext) => _c.open(key, nonce, ciphertext);
+}
+
+class LiveStore implements live.VaultStore {
+  final MemoryStore s;
+  LiveStore(this.s);
+  @override
+  String? read(String key) => s.read(key);
+  @override
+  void write(String key, String value) => s.write(key, value);
+  @override
+  void remove(String key) => s.remove(key);
+}
 
 void main() {
   late MemoryStore store;
@@ -131,21 +176,175 @@ void main() {
     expect(store.data, isEmpty);
   });
 
-  test('unreadable or changed copies are deleted', () async {
-    for (final bad in [
-      'not json',
-      '[]',
-      '{"v":3}',
-      '{"v":2,"kdf":"PBKDF2-SHA256","i":1000,"s":"AA==","n":"AA==","c":"AA==","t":0}',
-    ]) {
-      store.data[SessionVault.storageKey] = bad;
-      expect(vault().state, VaultState.none, reason: bad);
-      expect(store.data, isEmpty, reason: bad);
-    }
+  test('damaged copies and copies of a newer version stay, and are named', () async {
     await vault().lock('seed', seed, 'pw-12345');
-    final env = envelope()..['i'] = 50000000; // would hang the page
-    store.data[SessionVault.storageKey] = jsonEncode(env);
-    expect(vault().state, VaultState.none);
+    final hang = jsonEncode(envelope()..['i'] = 50000000); // would hang the page
+    final short = jsonEncode(envelope()..['c'] = 'AAAA');
+    for (final (raw, state) in [
+      ('not json', VaultState.damaged),
+      ('[]', VaultState.damaged),
+      ('{"v":"2"}', VaultState.damaged),
+      ('{"v":2,"kdf":"PBKDF2-SHA256","i":1000,"s":"AA==","n":"AA==","c":"AA==","t":0}', VaultState.damaged),
+      (hang, VaultState.damaged),
+      (short, VaultState.damaged),
+      ('{"v":3}', VaultState.newer),
+    ]) {
+      store.data[SessionVault.storageKey] = raw;
+      final v = vault();
+      expect(v.state, state, reason: raw);
+      expect(await v.unlock('pw-12345'), isA<Unusable>(), reason: raw);
+      v.close();
+      expect(store.data[SessionVault.storageKey], raw, reason: raw);
+    }
+  });
+
+  test('the right password on a copy without a usable wallet: it stays, no try is counted', () async {
+    await vault().lock('future type', seed, 'pw-12345').then((_) {}, onError: (Object _) {});
+    expect(store.data, isEmpty, reason: 'this version does not write such a copy itself');
+    final cipher = ReferenceVaultCipher();
+    await vault().lock('seed', seed, 'pw-12345');
+    final env = envelope();
+    final key = await cipher.deriveKey('pw-12345', base64Decode(env['s']), 1000);
+    env['c'] = base64Encode(await cipher.seal(
+        key, base64Decode(env['n']), utf8.encode('{"type":"future","value":"x"}')));
+    final raw = store.data[SessionVault.storageKey] = jsonEncode(env);
+    expect(await vault().unlock('pw-12345'), isA<Unusable>());
+    expect(store.data[SessionVault.storageKey], raw);
+  });
+
+  test('an error is not a wrong password', () async {
+    await vault().lock('seed', seed, 'correct horse');
+    final raw = store.data[SessionVault.storageKey];
+    final cipher = BadCipher();
+    final v = SessionVault(store, cipher, now: () => now, iterations: 1000);
+    for (var i = 0; i < 6; i++) {
+      cipher
+        ..noKeys = i.isEven
+        ..noOpen = i.isOdd;
+      expect(await v.unlock('correct horse'), isA<NotChecked>());
+    }
+    expect(store.data[SessionVault.storageKey], raw);
+    cipher.noKeys = cipher.noOpen = false;
+    expect(await v.unlock('correct horse'), isA<Unlocked>());
+  });
+
+  test('tries left are known before a password is typed', () async {
+    expect(vault().triesLeft, 5);
+    await vault().lock('seed', seed, 'correct horse');
+    for (var i = 0; i < 3; i++) {
+      await vault().unlock('wrong');
+    }
+    expect(vault().triesLeft, 2);
+  });
+
+  group('saving', () {
+    test('storage full or garbled: not on, and the copy before it stays', () async {
+      final bad = BadStore();
+      SessionVault v() => SessionVault(bad, ReferenceVaultCipher(), now: () => now, iterations: 1000);
+      bad.full = true;
+      final first = v();
+      await expectLater(first.lock('seed', seed, 'pw-12345'), throwsA(isA<NotSaved>()));
+      expect(first.isOpen, isFalse);
+      bad.full = false;
+      await v().lock('seed', seed, 'pw-12345');
+      final old = bad.data[SessionVault.storageKey];
+      bad.full = true;
+      final second = v();
+      await expectLater(second.lock('wif', 'x', 'other-pw', replacing: old), throwsA(isA<NotSaved>()));
+      expect(second.isOpen, isFalse);
+      expect(bad.data[SessionVault.storageKey], old);
+      bad
+        ..full = false
+        ..garbles = true;
+      await expectLater(v().lock('wif', 'x', 'other-pw', replacing: old), throwsA(isA<NotSaved>()));
+    });
+
+    test('an update that is not kept says so', () async {
+      final bad = BadStore();
+      final v = SessionVault(bad, ReferenceVaultCipher(), now: () => now, iterations: 1000);
+      await v.lock('seed', seed, 'pw-12345');
+      bad.full = true;
+      expect(await v.update('seed', 'legal winner thank'), isFalse);
+    });
+
+    test('opening works although the renewal is not kept', () async {
+      final bad = BadStore();
+      SessionVault v() => SessionVault(bad, ReferenceVaultCipher(), now: () => now, iterations: 1000);
+      await v().lock('seed', seed, 'pw-12345');
+      bad.full = true;
+      final next = v();
+      expect(await next.unlock('pw-12345'), isA<Unlocked>());
+      expect(next.isOpen, isTrue);
+    });
+  });
+
+  group('another copy', () {
+    test('is replaced only when it is the one that was agreed to', () async {
+      await vault().lock('seed', seed, 'pw-12345');
+      final first = store.data[SessionVault.storageKey]!;
+      await expectLater(vault().lock('wif', 'x', 'other-pw'), throwsA(isA<CopyExists>()));
+      await expectLater(vault().lock('wif', 'x', 'other-pw', replacing: 'seen before'), throwsA(isA<CopyExists>()));
+      expect(store.data[SessionVault.storageKey], first);
+      store.data[SessionVault.storageKey] = 'damaged';
+      await expectLater(vault().lock('wif', 'x', 'other-pw'), throwsA(isA<CopyExists>()));
+      await vault().lock('wif', 'x', 'other-pw', replacing: 'damaged');
+      expect(await vault().unlock('other-pw'), isA<Unlocked>());
+    });
+
+    test('saved by another tab: this one is off, and does not overwrite it', () async {
+      final a = vault();
+      await a.lock('seed', seed, 'pw-12345');
+      await SessionVault(store, ReferenceVaultCipher(), now: () => now, iterations: 1000)
+          .lock('wif', 'x', 'other-pw', replacing: store.data[SessionVault.storageKey]);
+      final other = store.data[SessionVault.storageKey];
+      expect(a.isOpen, isFalse);
+      expect(await a.update('seed', 'y'), isFalse);
+      expect(store.data[SessionVault.storageKey], other);
+    });
+
+    test('saved while a password is being checked: neither counted against nor overwritten', () async {
+      for (final password in ['pw-12345', 'wrong']) {
+        store = MemoryStore();
+        await vault().lock('seed', seed, 'pw-12345');
+        final cipher = BadCipher()
+          ..whileOpening = () => store.data[SessionVault.storageKey] = '{"v":2,"c":"of the other tab"}';
+        final v = SessionVault(store, cipher, now: () => now, iterations: 1000);
+        expect(await v.unlock(password), password == 'wrong' ? isA<NotChecked>() : isA<Unlocked>());
+        expect(store.data[SessionVault.storageKey], '{"v":2,"c":"of the other tab"}');
+        expect(v.isOpen, isFalse);
+      }
+    });
+  });
+
+  group('the live version 3.2.0', () {
+    live.SessionVault old() =>
+        live.SessionVault(LiveStore(store), LiveCipher(), now: () => now, random: Random(9), iterations: 1000);
+
+    for (final (type, value) in [('seed', seed), ('wif', 'KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn')]) {
+      test('$type: each opens the copy of the other, and what the other made of it', () async {
+        await old().lock(type, value, 'correct horse');
+        expect(vault().state, VaultState.locked);
+        expect(((await vault().unlock('correct horse')) as Unlocked).value, value);
+        expect(old().state, live.VaultState.locked); // written again by the new version
+        final r = await old().unlock('correct horse') as live.Unlocked;
+        expect((r.type, r.value), (type, value));
+
+        store = MemoryStore();
+        await vault().lock(type, value, 'correct horse');
+        final keys = envelope().keys.toList();
+        expect(((await old().unlock('correct horse')) as live.Unlocked).value, value);
+        expect(envelope().keys.toList(), keys);
+        expect(((await vault().unlock('correct horse')) as Unlocked).value, value);
+      });
+    }
+
+    test('both count wrong passwords in the same place', () async {
+      await old().lock('seed', seed, 'correct horse');
+      await old().unlock('wrong');
+      await vault().unlock('wrong');
+      expect(((await old().unlock('wrong')) as live.WrongPassword).triesLeft, 2);
+      expect(vault().triesLeft, 2);
+    });
   });
 
   test('a changed ciphertext does not open', () async {
@@ -172,7 +371,7 @@ void main() {
       saveLegacy();
       final v = vault();
       expect(v.state, VaultState.legacy);
-      final r = v.readLegacy(secret)!;
+      final r = v.readLegacy(secret) as Unlocked;
       expect(r.type, 'seed');
       expect(r.value, seed);
     });
@@ -180,25 +379,33 @@ void main() {
     test('choosing a password replaces it and clears the old flag', () async {
       saveLegacy();
       final v = vault();
-      await v.lock('seed', v.readLegacy(secret)!.value, 'new password');
+      await v.lock('seed', (v.readLegacy(secret) as Unlocked).value, 'new password', replacing: v.stored);
       expect(envelope()['v'], 2);
       expect(store.data.containsKey(SessionVault.legacyFlagKey), isFalse);
       expect(await vault().unlock('new password'), isA<Unlocked>());
     });
 
-    test('is not used when Remember was off, expired, or the key differs', () {
+    test('is deleted when Remember was off or it expired', () {
       saveLegacy(flag: false);
-      expect(vault().readLegacy(secret), isNull);
+      expect(vault().readLegacy(secret), isA<Forgotten>());
+      expect(store.data, isEmpty);
 
       saveLegacy(savedAt: now.subtract(const Duration(days: 8)).toIso8601String());
-      expect(vault().readLegacy(secret), isNull);
+      expect(vault().readLegacy(secret), isA<Forgotten>());
+      expect(store.data, isEmpty);
+    });
 
-      saveLegacy();
-      expect(vault().readLegacy('ff' * 32), isNull);
-      expect(vault().readLegacy(''), isNull);
-
+    test('stays when it cannot be read', () {
+      for (final key in ['ff' * 32, '']) {
+        saveLegacy();
+        expect(vault().readLegacy(key), isA<Unusable>());
+        expect(store.data, hasLength(2));
+      }
       saveLegacy(type: 'other');
-      expect(vault().readLegacy(secret), isNull);
+      expect(vault().readLegacy(secret), isA<Unusable>());
+      saveLegacy(savedAt: 'no date');
+      expect(vault().readLegacy(secret), isA<Unusable>());
+      expect(store.data, hasLength(2));
     });
   });
 }

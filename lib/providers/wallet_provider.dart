@@ -138,8 +138,10 @@ class WalletProvider with ChangeNotifier {
   int _txCount = 0;
   bool _historyUnavailable = false;
   bool _olderNotShown = false;
-  // A remembered wallet waits behind its password (start screen).
-  bool _hasLockedWallet = false;
+  // The remembered wallet, as the start screen shows it.
+  VaultState _remembered = VaultState.none;
+  // "Remember" went off by itself: the new wallet was not kept.
+  bool _rememberFailed = false;
   // A wallet remembered by 3.1.x was opened with the old built-in key and
   // waits for the user to choose a password or turn "Remember" off.
   bool _legacyMigrationPending = false;
@@ -173,7 +175,24 @@ class WalletProvider with ChangeNotifier {
   String get message => _message;
   bool get isLoaded => _wallet != null;
   bool get rememberSessionEnabled => _wallet != null && _vault.isOpen;
-  bool get hasLockedWallet => _hasLockedWallet;
+  /// A remembered wallet waits behind its password (start screen).
+  bool get hasLockedWallet => _wallet == null && _remembered == VaultState.locked;
+
+  /// There is a remembered wallet that this version cannot open.
+  bool get hasUnreadableWallet =>
+      _wallet == null &&
+      switch (_remembered) {
+        VaultState.damaged || VaultState.newer || VaultState.legacy => true,
+        VaultState.locked || VaultState.none => false,
+      };
+  VaultState get remembered => _remembered;
+  int get unlockTriesLeft => _vault.triesLeft;
+  bool get rememberFailed => _rememberFailed;
+
+  /// The remembered copy that turning "Remember" on for the open wallet would
+  /// replace and that is not known to be of the same wallet. The user is asked.
+  String? get otherRememberedCopy =>
+      _vault.isOpen || _legacyMigrationPending ? null : _vault.stored;
   bool get legacyMigrationPending => _legacyMigrationPending;
   List<TransactionModel> get transactions => _transactions;
   List<TransactionModel> get visibleTransactions => _transactions;
@@ -402,7 +421,12 @@ class WalletProvider with ChangeNotifier {
 
   WalletProvider() {
     appInBackground.addListener(_tabChanged);
-    _stopListening = onStoredElsewhere(StorageService.pendingPaymentsKey, _loadUnknownPayments);
+    final payments = onStoredElsewhere(StorageService.pendingPaymentsKey, _loadUnknownPayments);
+    final remembered = onStoredElsewhere(SessionVault.storageKey, _lookAtRemembered);
+    _stopListening = () {
+      payments();
+      remembered();
+    };
     _loadRpcEndpoint();
     _initializeSessionPersistence();
   }
@@ -419,20 +443,19 @@ class WalletProvider with ChangeNotifier {
   }
 
   Future<void> _initializeSessionPersistence() async {
-    switch (_vault.state) {
-      case VaultState.locked:
-        _hasLockedWallet = true;
-      case VaultState.legacy:
-        final old = _vault.readLegacy(Config.sessionEncryptionSecretHex);
+    if (_vault.state == VaultState.legacy) {
+      final old = _vault.readLegacy(Config.sessionEncryptionSecretHex);
+      if (old is Unlocked) {
         // Set before the wallet opens, so the dashboard sees it on its first frame.
-        _legacyMigrationPending = old != null;
-        if (old == null || !await _restoreWalletFromPersistentSession(old.type, old.value)) {
-          _legacyMigrationPending = false;
-          _vault.forget();
-        }
-      case VaultState.none:
-        break;
+        _legacyMigrationPending = true;
+        _legacyMigrationPending = await _restoreWalletFromPersistentSession(old.type, old.value);
+      }
     }
+    _lookAtRemembered();
+  }
+
+  void _lookAtRemembered() {
+    _remembered = _vault.state;
     notifyListeners();
   }
 
@@ -440,11 +463,10 @@ class WalletProvider with ChangeNotifier {
   Future<UnlockResult> unlockRememberedWallet(String password) async {
     final result = await _vault.unlock(password);
     if (result is Unlocked) {
-      _hasLockedWallet = false;
       if (!await _restoreWalletFromPersistentSession(result.type, result.value)) {
-        _vault.forget();
-        notifyListeners();
-        return const Forgotten();
+        _vault.close();
+        _lookAtRemembered();
+        return const Unusable();
       }
       _message = '✅ Wallet unlocked.';
       notifyListeners();
@@ -456,32 +478,41 @@ class WalletProvider with ChangeNotifier {
       });
       return result;
     }
-    if (result is Forgotten) _hasLockedWallet = false;
-    notifyListeners();
+    _lookAtRemembered();
     return result;
   }
 
   /// Deletes the remembered wallet from this browser (start screen).
   void forgetRememberedWallet() {
     _vault.forget();
-    _hasLockedWallet = false;
-    notifyListeners();
+    _lookAtRemembered();
   }
 
   /// Turns "Remember" on for the open wallet, locked with [password].
-  Future<void> enableRemember(String password) async {
+  /// [replacing] is the [otherRememberedCopy] the user agreed to replace.
+  /// Throws [NotSaved] or [CopyExists] when nothing was saved.
+  Future<void> enableRemember(String password, {String? replacing}) async {
     final payload = _sessionPayload();
     if (payload == null) return;
-    await _vault.lock(payload.type, payload.value, password);
+    await _vault.lock(payload.type, payload.value, password,
+        replacing: _legacyMigrationPending ? _vault.stored : replacing);
     _legacyMigrationPending = false;
-    notifyListeners();
+    _rememberFailed = false;
+    _lookAtRemembered();
   }
 
   /// Turns "Remember" off: the stored copy is deleted.
   void disableRemember() {
-    _vault.forget();
+    _forgetOwnCopy();
+    _lookAtRemembered();
+  }
+
+  // Not the copy of another wallet, and not one that cannot be read.
+  void _forgetOwnCopy() {
+    if (_vault.isOpen || _legacyMigrationPending) _vault.forget();
+    _vault.close();
     _legacyMigrationPending = false;
-    notifyListeners();
+    _rememberFailed = false;
   }
 
   Future<bool> _restoreWalletFromPersistentSession(String type, String value) async {
@@ -530,20 +561,23 @@ class WalletProvider with ChangeNotifier {
 
   /// The open wallet changed (a migration to a new seed): the remembered copy
   /// follows it, with the key already in memory.
-  void _persistCurrentSession() {
+  Future<void> _persistCurrentSession() async {
     final payload = _sessionPayload();
     if (payload == null || !_vault.isOpen) return;
-    _vault.update(payload.type, payload.value);
+    if (await _vault.update(payload.type, payload.value)) return;
+    _vault.close();
+    _rememberFailed = true;
+    _message = '$_message "Remember" is off now: this browser could not store the new wallet.'.trim();
+    _lookAtRemembered();
   }
 
-  /// A wallet typed in or created by hand replaces any remembered one: the
-  /// user turns "Remember" on for it in Settings.
+  /// A wallet typed in or created by hand. A remembered one stays as it is
+  /// until the user turns "Remember" on for this wallet and agrees to replace it.
   void _startFreshSession() {
-    if (_hasLockedWallet || _legacyMigrationPending || _vault.isOpen) {
-      _vault.forget();
-      _hasLockedWallet = false;
-      _legacyMigrationPending = false;
-    }
+    _vault.close();
+    _legacyMigrationPending = false;
+    _rememberFailed = false;
+    _remembered = _vault.state;
   }
 
   // The stored endpoint is checked against the same rules as typed input, so a
@@ -1403,7 +1437,7 @@ class WalletProvider with ChangeNotifier {
       return await _walletService.getNetworkInfo(_rpcUrl, _rpcUser, _rpcPassword);
     }
 
-    /// Closes the wallet and deletes the remembered copy from this browser.
+    /// Closes the wallet and deletes its remembered copy from this browser.
     /// [forgetRemembered] false only resets the screen state (the setup
     /// screen's back arrow), leaving a remembered wallet behind its password.
     void logout({bool forgetRemembered = true}) {
@@ -1420,11 +1454,9 @@ class WalletProvider with ChangeNotifier {
       _transactions = [];
       _isLoadingTxs = false;
       if (forgetRemembered) {
-        _vault.forget();
-        _hasLockedWallet = false;
-        _legacyMigrationPending = false;
+        _forgetOwnCopy();
       }
-      notifyListeners();
+      _lookAtRemembered();
     }
 
     // Changed from Future<void> to Future<bool>

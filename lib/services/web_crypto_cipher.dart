@@ -72,8 +72,10 @@ class WebCryptoCipher implements VaultCipher {
           )
           .toDart;
       return (out as JSArrayBuffer).toDart.asUint8List();
-    } catch (_) {
-      return null; // OperationError: wrong password or changed data
+    } catch (e) {
+      // Wrong password or changed data. Anything else is no answer.
+      if ('$e'.contains('OperationError')) return null;
+      rethrow;
     }
   }
 }

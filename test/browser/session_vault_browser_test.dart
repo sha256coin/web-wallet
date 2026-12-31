@@ -26,6 +26,7 @@ import 'package:s256_web_wallet/services/storage_service.dart';
 import 'package:s256_web_wallet/services/web_crypto_cipher.dart';
 
 import '../helpers/reference_vault_cipher.dart';
+import '../helpers/session_vault_3_2_0.dart' as live;
 
 const mock = 'http://127.0.0.1:19911';
 const seed =
@@ -45,6 +46,27 @@ class GuardedClient extends http.BaseClient {
 }
 
 Future<T> guarded<T>(Future<T> Function() body) => http.runWithClient(body, () => GuardedClient());
+
+// Version 3.2.0 on the same browser storage and Web Crypto.
+class _LiveStore implements live.VaultStore {
+  final _s = StorageService();
+  @override
+  String? read(String key) => _s.read(key);
+  @override
+  void write(String key, String value) => _s.write(key, value);
+  @override
+  void remove(String key) => _s.remove(key);
+}
+
+class _LiveCipher implements live.VaultCipher {
+  final _c = WebCryptoCipher();
+  @override
+  Future<Object> deriveKey(String p, Uint8List salt, int i) => _c.deriveKey(p, salt, i);
+  @override
+  Future<Uint8List> seal(Object key, Uint8List n, Uint8List d) => _c.seal(key, n, d);
+  @override
+  Future<Uint8List?> open(Object key, Uint8List n, Uint8List d) => _c.open(key, n, d);
+}
 
 web.Storage get storage => web.window.localStorage;
 String? get stored => storage.getItem(SessionVault.storageKey);
@@ -96,6 +118,7 @@ void main() {
       expect(await web.open(wrong, nonce, sealed), isNull);
       sealed[5] ^= 1;
       expect(await web.open(key, nonce, sealed), isNull);
+      await expectLater(web.open(Object(), nonce, sealed), throwsA(anything), reason: 'an error is no answer');
     });
   });
 
@@ -157,15 +180,76 @@ void main() {
           expect(stored, isNull);
         }));
 
-    test('opening another wallet by hand replaces the remembered one', () => guarded(() async {
+    test('another wallet opened by hand: the remembered one stays, also after logging out', () => guarded(() async {
           final p = await opened(seed);
           await p.enableRemember('a long password');
+          final copy = stored;
           final page2 = WalletProvider();
           expect(page2.hasLockedWallet, isTrue);
           expect(await page2.loadSeedWallet(otherSeed, showLoadedMessage: false), isTrue);
-          expect(stored, isNull);
-          expect(page2.hasLockedWallet, isFalse);
           expect(page2.rememberSessionEnabled, isFalse);
+          expect(page2.otherRememberedCopy, copy);
+
+          // Not without the user's yes.
+          await expectLater(page2.enableRemember('another password'), throwsA(isA<CopyExists>()));
+          expect(stored, copy);
+          expect(page2.rememberSessionEnabled, isFalse);
+          page2.logout();
+          expect(stored, copy);
+          expect(page2.hasLockedWallet, isTrue);
+
+          expect(await page2.loadSeedWallet(otherSeed, showLoadedMessage: false), isTrue);
+          await page2.enableRemember('another password', replacing: page2.otherRememberedCopy);
+          expect(page2.rememberSessionEnabled, isTrue);
+          expect(p.rememberSessionEnabled, isFalse, reason: 'the first tab: its copy is gone');
+          p.logout();
+          expect(stored, isNotNull, reason: 'it is not the copy of the first tab');
+          final page3 = WalletProvider();
+          expect(await page3.unlockRememberedWallet('another password'), isA<Unlocked>());
+          expect(page3.wallet!.mnemonic, otherSeed);
+        }));
+
+    test('a damaged or newer copy stays and is named; then it is replaced on request', () => guarded(() async {
+          for (final (raw, state) in [('not json', VaultState.damaged), ('{"v":3}', VaultState.newer)]) {
+            storage.setItem(SessionVault.storageKey, raw);
+            final start = WalletProvider();
+            expect(start.remembered, state);
+            expect(start.hasUnreadableWallet, isTrue);
+            expect(start.hasLockedWallet, isFalse);
+            final p = await opened(seed);
+            p.logout();
+            expect(stored, raw);
+            expect(await p.loadSeedWallet(seed, showLoadedMessage: false), isTrue);
+            await p.enableRemember('a long password', replacing: p.otherRememberedCopy);
+            expect(WalletProvider().hasLockedWallet, isTrue);
+            storage.clear();
+          }
+        }));
+
+    test('the storage of the browser is full: Remember stays off', () => guarded(() async {
+          final p = await opened(seed);
+          var filler = 'x' * (1 << 20);
+          for (var i = 0; filler.isNotEmpty; i++) {
+            try {
+              storage.setItem('filler$i', filler);
+            } catch (_) {
+              filler = filler.substring(0, filler.length ~/ 2);
+            }
+          }
+          await expectLater(p.enableRemember('a long password'), throwsA(isA<NotSaved>()));
+          expect(p.rememberSessionEnabled, isFalse);
+          expect(stored, isNull);
+        }));
+
+    test('a copy deleted by another tab: Remember shows as off', () => guarded(() async {
+          final p = await opened(seed);
+          await p.enableRemember('a long password');
+          final copy = stored;
+          // Another tab forgets the copy: this one shows it as off.
+          storage.removeItem(SessionVault.storageKey);
+          expect(p.rememberSessionEnabled, isFalse);
+          storage.setItem(SessionVault.storageKey, copy!);
+          expect(p.rememberSessionEnabled, isTrue);
         }));
 
     test('five wrong passwords delete it', () => guarded(() async {
@@ -232,6 +316,20 @@ void main() {
           expect(p.isLoaded, isFalse);
           expect(p.hasLockedWallet, isFalse);
         }));
+
+    test('the live version 3.2.0 and this one open each other\'s copy', () async {
+      const wif = 'KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn';
+      live.SessionVault old() => live.SessionVault(_LiveStore(), _LiveCipher());
+      SessionVault now() => SessionVault(StorageService(), WebCryptoCipher());
+      await old().lock('seed', seed, 'secret words');
+      expect(((await now().unlock('secret words')) as Unlocked).value, seed);
+      expect(((await old().unlock('secret words')) as live.Unlocked).value, seed);
+      storage.clear();
+      await now().lock('wif', wif, 'secret words');
+      expect(await old().unlock('wrong'), isA<live.WrongPassword>());
+      expect(((await old().unlock('secret words')) as live.Unlocked).value, wif);
+      expect(((await now().unlock('secret words')) as Unlocked).value, wif);
+    });
 
     test('the real localStorage vault opens on a new page', () async {
       final v = SessionVault(StorageService(), WebCryptoCipher());

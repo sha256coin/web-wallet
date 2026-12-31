@@ -3995,6 +3995,10 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
           subtitle: Text(
             provider.rememberSessionEnabled
                 ? 'On: kept in this browser, locked with your password. Logging out deletes it.'
+                : provider.rememberFailed
+                    ? 'Off: this browser could not store the new wallet. An older copy may still open your old wallet.'
+                : provider.otherRememberedCopy != null
+                    ? 'Off for this wallet. This browser still keeps a remembered wallet from before.'
                 : 'Off: you enter your seed phrase or private key again after a reload or when you come back.',
           ),
           secondary: const Icon(Icons.lock_outline_rounded),
@@ -4162,7 +4166,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
               Text('• Keeps your seed phrase or private key in this browser, locked with a password you choose.'),
               Text('• After a reload or when you come back, the password opens the wallet.'),
               Text('• The key that opens it is made from your password on this device. It is not in the web wallet and is never sent anywhere.'),
-              Text('• It is deleted when you log out, after 5 wrong passwords, or 7 days after you last opened it.'),
+              Text('• It is deleted when you log out, after 5 wrong passwords, or 7 days after you last opened it. A copy that can\'t be read stays until you delete it.'),
               SizedBox(height: 12),
               Text('What it does not protect against:'),
               SizedBox(height: 6),
