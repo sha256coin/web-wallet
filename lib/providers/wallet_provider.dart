@@ -2,6 +2,8 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import '../models/wallet_model.dart';
 import '../models/transaction_model.dart';
+import '../services/app_activity.dart';
+import '../services/browser_tab.dart';
 import '../services/coin_choice.dart';
 import '../services/hd_addresses.dart';
 import '../services/payment_cancel.dart';
@@ -34,7 +36,22 @@ class WalletProvider with ChangeNotifier {
   final Set<String> _checkedPayments = {};
   bool _isCheckingPayments = false;
   bool _isSending = false;
+  bool _isCancelling = false;
+  bool _isMigrating = false;
   Timer? _paymentTimer;
+  late final void Function() _stopListening;
+
+  // When the balance was read last, and whether it is known to be old.
+  DateTime? _lastSync;
+  bool _needsRefresh = false;
+  int _balanceNo = 0, _balanceShown = 0, _historyNo = 0, _historyShown = 0;
+  String? _historyOf; // the wallet the list belongs to
+
+  DateTime? get lastSync => _lastSync;
+  bool get needsRefresh => _needsRefresh;
+
+  /// A payment is on its way to the network.
+  bool get isSending => _isSending || _isCancelling || _isMigrating;
 
   WalletModel? _wallet;
 
@@ -384,8 +401,21 @@ class WalletProvider with ChangeNotifier {
   }
 
   WalletProvider() {
+    appInBackground.addListener(_tabChanged);
+    _stopListening = onStoredElsewhere(StorageService.pendingPaymentsKey, _loadUnknownPayments);
     _loadRpcEndpoint();
     _initializeSessionPersistence();
+  }
+
+  void _opened({required bool balanceKnown}) {
+    _balanceShown = ++_balanceNo; // answers for the wallet before are too late
+    _lastSync = balanceKnown ? DateTime.now() : null;
+    _needsRefresh = !balanceKnown;
+  }
+
+  // A hidden tab asks nothing; AppRefresher looks when it is shown again.
+  void _tabChanged() {
+    if (appInBackground.value) _paymentTimer?.cancel();
   }
 
   Future<void> _initializeSessionPersistence() async {
@@ -630,16 +660,24 @@ class WalletProvider with ChangeNotifier {
   }
 
   /// True when the balance is up to date. On a failure the last one is kept.
-  Future<bool> refreshBalance() async {
+  /// With [quiet] neither a message on failure nor the history.
+  Future<bool> refreshBalance({bool quiet = false}) async {
       if (_wallet == null) return false;
+      await _loadUnknownPayments(); // another tab may have changed them
       if (_unknownPayments.isNotEmpty || _watchedPayments.isNotEmpty) await checkUnknownPayments();
       if (_wallet == null) return false;
 
       final epoch = _endpointEpoch;
       final address = _wallet!.address;
+      final no = ++_balanceNo;
       try {
         final fresh = await _fetchAndPopulateWalletBalances(address, await _addresses());
         if (epoch != _endpointEpoch || _wallet?.address != address) return false;
+        // An answer to a later question is on screen already.
+        if (no < _balanceShown) return true;
+        _balanceShown = no;
+        _lastSync = DateTime.now();
+        _needsRefresh = false;
 
         final hasMempoolActivity = fresh['isPending'] as bool;
         if (!hasMempoolActivity) {
@@ -658,16 +696,27 @@ class WalletProvider with ChangeNotifier {
         notifyListeners();
 
         // Refresh transaction history in background
-        fetchTransactions();
+        if (!quiet) fetchTransactions();
         return true;
       } catch (e) {
-        if (epoch != _endpointEpoch || _wallet?.address != address) return false;
+        if (quiet || epoch != _endpointEpoch || _wallet?.address != address) return false;
         _message = _wallet!.balanceKnown
             ? '⚠️ Could not refresh, showing the last known balance. ${friendlyError(e)}'
             : '⚠️ Could not refresh, balance unavailable. ${friendlyError(e)}';
         notifyListeners();
         return false;
       }
+  }
+
+  /// Only what became of payments, also of those another tab has sent.
+  Future<void> checkPending() async {
+    await _loadUnknownPayments();
+    if (_localPendingTxs.isNotEmpty) {
+      // Checks the others too.
+      await Future.wait([refreshBalance(quiet: true), fetchTransactions()]);
+    } else if (_unknownPayments.isNotEmpty || _watchedPayments.isNotEmpty) {
+      await checkUnknownPayments();
+    }
   }
 
   /// An unknown payment is a warning, not a failure.
@@ -683,9 +732,9 @@ class WalletProvider with ChangeNotifier {
     _unknownPayments = list.where((p) => p.isOpen).toList();
     _watchedPayments = list.where((p) => !p.isOpen).toList();
     _paymentTimer?.cancel();
-    if (list.isNotEmpty) {
-      _paymentTimer =
-          Timer(Duration(seconds: _unknownPayments.isEmpty ? 60 : 20), checkUnknownPayments);
+    if (list.isNotEmpty && !appInBackground.value) {
+      _paymentTimer = Timer(Duration(seconds: _unknownPayments.isEmpty ? 60 : 20),
+          () => onlyOnScreen(checkUnknownPayments, unless: () => isSending));
     }
     notifyListeners();
   }
@@ -725,15 +774,37 @@ class WalletProvider with ChangeNotifier {
 
   /// Tries to send the coins of [p] back to this wallet instead.
   Future<void> cancelPayment(PendingPayment p, CancelQuote quote) async {
-    if (!canCancel(p) || quote.problem != null) return;
-    final wifOf = await _walletKeys();
-    // The timer may just be checking; the tap must not get lost.
-    while (_isCheckingPayments) {
-      await Future.delayed(const Duration(milliseconds: 100));
+    if (!canCancel(p) || quote.problem != null || _isCancelling) return;
+    _isCancelling = true;
+    try {
+      final done = await _alone(() async {
+        // Another tab may have cancelled it, or seen it go through.
+        await _loadUnknownPayments();
+        final now = _unknownPayments.where((q) => q.txid == p.txid).firstOrNull;
+        if (now == null || now.cancel != null) return true;
+        final wifOf = await _walletKeys();
+        // The timer may just be checking; the tap must not get lost.
+        while (_isCheckingPayments) {
+          await Future.delayed(const Duration(milliseconds: 100));
+        }
+        await _settlePayments((checker, q) =>
+            q.txid == p.txid ? checker.cancel(q, signCancel(q, quote, wifOf)) : checker.check(q));
+        return true;
+      }, busy: false);
+      if (!done) _message = '⚠️ $_busyElsewhere';
+    } finally {
+      _isCancelling = false;
+      notifyListeners();
     }
-    await _settlePayments((checker, q) =>
-        q.txid == p.txid ? checker.cancel(q, signCancel(q, quote, wifOf)) : checker.check(q));
   }
+
+  static const String _busyElsewhere =
+      'Another tab with this wallet is just sending a payment. Wait until it is done, then try again.';
+
+  // Two tabs must not send at the same time: neither would know of the other's
+  // payment yet.
+  Future<T> _alone<T>(Future<T> Function() job, {required T busy}) =>
+      inOneTabOnly('s256_payment', job, busy: busy);
 
   /// The user has read that a reorganisation changed the outcome.
   Future<void> markPaymentRead(PendingPayment p) async {
@@ -790,33 +861,53 @@ class WalletProvider with ChangeNotifier {
       await _loadUnknownPayments();
       notifyListeners();
     }
-    if (settled) unawaited(refreshBalance());
+    if (settled) {
+      _needsRefresh = true;
+      if (!appInBackground.value) unawaited(refreshBalance());
+    }
   }
 
   @override
   void dispose() {
+    appInBackground.removeListener(_tabChanged);
+    _stopListening();
     _paymentTimer?.cancel();
     super.dispose();
   }
 
-    /// Fetch first page of transactions for the current wallet address.
-    Future<void> fetchTransactions() async {
-      if (_wallet == null) return;
+    /// The newest page of the history. Older pages that were loaded stay.
+    /// False when the explorer could not be asked.
+    Future<bool> fetchTransactions() async {
+      if (_wallet == null) return false;
+      final no = ++_historyNo;
       _isLoadingTxs = true;
       notifyListeners();
 
+      final address = _wallet!.address;
       try {
-        final address = _wallet!.address;
         final page = await _historyPage(0);
-        if (_wallet?.address != address) return;
+        if (_wallet?.address != address) return false;
+        if (no < _historyShown) return true;
+        _historyShown = no;
+        final before = _historyOf == address ? _transactions : const <TransactionModel>[];
+        final now = {for (final t in page.list) t.txid};
+        // Without a common payment there would be a gap in between.
+        final joined = before.length > page.list.length && before.any((t) => now.contains(t.txid));
+        _transactions = [
+          ...page.list,
+          if (joined) ...before.where((t) => !now.contains(t.txid)),
+        ];
+        _historyOf = address;
         _txCount = page.total;
-        _olderNotShown = page.older;
-        _transactions = page.list;
+        if (!joined) _olderNotShown = page.older;
         _historyUnavailable = false;
+        return true;
       } catch (_) {
-        _historyUnavailable = true; // what is on screen stays
+        // What is on screen stays. Cut off by hiding the tab is not a failure.
+        if (!appInBackground.value) _historyUnavailable = true;
+        return false;
       } finally {
-        _isLoadingTxs = false;
+        if (no == _historyNo) _isLoadingTxs = false;
         notifyListeners();
       }
     }
@@ -835,21 +926,28 @@ class WalletProvider with ChangeNotifier {
         };
       }
 
-      if (_unknownPayments.isNotEmpty) {
-        return {'success': false, 'blocked': true, 'message': WalletService.blockedMessage(_unknownPayments)};
-      }
-      if (_isSending) {
+      if (isSending) {
         return {'success': false, 'message': 'Transaction already in progress. Please wait.'};
       }
       _isSending = true;
       try {
-        return await _send(
-          toAddress,
-          amount,
-          manualFeeRateCoinPerKb: manualFeeRateCoinPerKb,
-          preferBatchSend: preferBatchSend,
-          message: message,
-        );
+        return await _alone(() async {
+          await _loadUnknownPayments(); // also those of other tabs
+          if (_unknownPayments.isNotEmpty) {
+            return {
+              'success': false,
+              'blocked': true,
+              'message': WalletService.blockedMessage(_unknownPayments),
+            };
+          }
+          return _send(
+            toAddress,
+            amount,
+            manualFeeRateCoinPerKb: manualFeeRateCoinPerKb,
+            preferBatchSend: preferBatchSend,
+            message: message,
+          );
+        }, busy: {'success': false, 'message': _busyElsewhere});
       } finally {
         _isSending = false;
         await _loadUnknownPayments();
@@ -1310,6 +1408,7 @@ class WalletProvider with ChangeNotifier {
     /// screen's back arrow), leaving a remembered wallet behind its password.
     void logout({bool forgetRemembered = true}) {
       _wallet = null;
+      _lastSync = null;
       _closeAddresses();
       _historyUnavailable = false;
       _unknownPayments = [];
@@ -1392,6 +1491,7 @@ class WalletProvider with ChangeNotifier {
           unconfirmedBalance: walletBalances?['unconfirmedBalance'] ?? 0.0,
           isPending: walletBalances?['isPending'] ?? false,
         );
+        _opened(balanceKnown: walletBalances != null);
 
         _isLoading = false;
         _message = balanceError ??
@@ -1476,6 +1576,7 @@ class WalletProvider with ChangeNotifier {
           unconfirmedBalance: walletBalances?['unconfirmedBalance'] ?? 0.0,
           isPending: walletBalances?['isPending'] ?? false,
         );
+        _opened(balanceKnown: walletBalances != null);
 
         _isLoading = false;
         _message = balanceError ??
@@ -1613,7 +1714,28 @@ class WalletProvider with ChangeNotifier {
       required bool oldKeySaved,
     }) async {
       if (_wallet == null || _wallet!.type != WalletType.wif) return false;
-      if (!oldKeySaved) return false;
+      if (!oldKeySaved || isSending) return false;
+      _isMigrating = true;
+      try {
+        final done = await _alone<bool?>(
+            () => _migrateToSeed(
+                words: words, skipSweep: skipSweep, preferBatchSweep: preferBatchSweep),
+            busy: null);
+        if (done == null) {
+          _message = '❌ $_busyElsewhere';
+          notifyListeners();
+        }
+        return done ?? false;
+      } finally {
+        _isMigrating = false;
+      }
+    }
+
+    Future<bool> _migrateToSeed({
+      required int words,
+      required bool skipSweep,
+      required bool preferBatchSweep,
+    }) async {
 
       _isLoading = true;
       _message = '⏳ Generating new seed phrase...';

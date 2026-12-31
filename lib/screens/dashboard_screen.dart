@@ -9,6 +9,7 @@ import '../widgets/address_help.dart';
 import '../widgets/old_key_dialog.dart';
 import '../widgets/qr_code_view.dart';
 import 'package:url_launcher/url_launcher.dart';
+import '../providers/app_refresher.dart';
 import '../providers/wallet_provider.dart';
 import '../services/wallet_service.dart';
 import '../widgets/payment_status_card.dart';
@@ -25,6 +26,7 @@ import '../widgets/balance_chart.dart';
 import '../widgets/custom_endpoint_badge.dart';
 import '../widgets/hud.dart';
 import '../widgets/status_strip.dart';
+import '../widgets/sync_line.dart';
 import '../widgets/rpc_endpoint_dialog.dart';
 import '../widgets/remember_password_dialog.dart';
 import 'network_info_screen.dart';
@@ -48,12 +50,10 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
   final TextEditingController _toController = TextEditingController();
   final TextEditingController _amountController = TextEditingController();
   final TextEditingController _messageController = TextEditingController();
-  late Timer _priceUpdateTimer;
-  PriceData? _priceData;
-  bool _priceLoading = true;
+  late final AppRefresher _refresher;
+  PriceData? get _priceData => _refresher.price;
   bool _advancedSend = false;
   bool _subtractFeeFromAmount = false;
-  final PriceService _priceService = PriceService();
   bool? _addressValid;       // null = unchecked, true = valid, false = invalid
   bool _isValidatingAddress = false;
   Timer? _addressDebounce;
@@ -69,9 +69,11 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
   @override
   void initState() {
     super.initState();
+    _refresher = context.read<AppRefresher>();
     _tabController = TabController(length: 5, vsync: this);
-    _fetchPrice();
-    _priceUpdateTimer = Timer.periodic(const Duration(minutes: 5), (_) => _fetchPrice());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _refresher.watchPrice();
+    });
     _amountController.addListener(() => setState(() {})); // triggers rebuild on type
     _tabController.addListener(() {
       // The sidebar and the title follow the selected tab.
@@ -112,20 +114,9 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
     ));
   }
 
-  Future<void> _fetchPrice() async {
-    final price = await _priceService.getS256Price();
-    if (mounted) {
-      setState(() {
-        // A failed refresh keeps the last known price.
-        _priceData = price ?? _priceData;
-        _priceLoading = false;
-      });
-    }
-  }
-
   @override
   void dispose() {
-    _priceUpdateTimer.cancel();
+    _refresher.stopWatching();
     _tabController.dispose();
     _toController.dispose();
     _amountController.dispose();
@@ -141,6 +132,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
   Widget build(BuildContext context) {
     final provider = context.watch<WalletProvider>();
     final wallet = provider.wallet!;
+    context.watch<AppRefresher>();
 
     final wide = MediaQuery.of(context).size.width >= S256Theme.wideLayout;
 
@@ -396,13 +388,11 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
           const SizedBox(width: 8),
           IconButton(
             onPressed: () {
-              provider.refreshBalance();
-              setState(() => _priceLoading = true);
-              _fetchPrice();
+              _refresher.refresh();
             },
             icon: const Icon(Icons.refresh_rounded),
             color: S256Colors.textLight,
-            tooltip: 'Refresh Balance',
+            tooltip: 'Refresh',
           ),
         ],
       ),
@@ -525,6 +515,12 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
             ],
           ),
         ),
+        const SizedBox(height: 10),
+        SyncLine(
+          lastSync: provider.lastSync,
+          updating: _refresher.updating,
+          problem: _refresher.problem,
+        ),
         if (provider.balanceIncomplete && wallet.balanceKnown) ...[
           const SizedBox(height: 8),
           const Text(
@@ -637,7 +633,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
         children: [
           const HudLabel('S256 / USD', slashes: false, color: S256Colors.textLight),
           const SizedBox(height: 8),
-          if (_priceLoading && _priceData == null)
+          if (!_refresher.priceAsked && _priceData == null)
             const SizedBox(
               width: 16,
               height: 16,

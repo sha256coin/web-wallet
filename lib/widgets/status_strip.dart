@@ -8,6 +8,7 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
 import '../providers/wallet_provider.dart';
+import '../services/app_activity.dart';
 import '../services/price_service.dart';
 import '../theme/s256_theme.dart';
 import 'hud.dart';
@@ -54,6 +55,7 @@ class _StatusStripState extends State<StatusStrip> with SingleTickerProviderStat
   Map<String, dynamic>? _info;
   bool _online = true;
   Timer? _timer;
+  DateTime? _loadedAt;
   final _scroll = ScrollController();
 
   // Auto-scroll. The items are drawn twice (a seamless loop) only while they
@@ -74,8 +76,8 @@ class _StatusStripState extends State<StatusStrip> with SingleTickerProviderStat
   @override
   void initState() {
     super.initState();
-    _load();
-    _timer = Timer.periodic(const Duration(minutes: 2), (_) => _load());
+    _tabChanged();
+    appInBackground.addListener(_tabChanged);
     _ticker.start();
   }
 
@@ -108,8 +110,18 @@ class _StatusStripState extends State<StatusStrip> with SingleTickerProviderStat
     }
   }
 
+  // Asks nothing while the tab is hidden, and looks again when it is shown.
+  void _tabChanged() {
+    _timer?.cancel();
+    if (appInBackground.value) return;
+    final at = _loadedAt;
+    if (at == null || DateTime.now().difference(at) >= const Duration(seconds: 10)) _load();
+    _timer = Timer.periodic(const Duration(minutes: 2), (_) => _load());
+  }
+
   @override
   void dispose() {
+    appInBackground.removeListener(_tabChanged);
     _timer?.cancel();
     _ticker.dispose();
     _scroll.dispose();
@@ -132,11 +144,12 @@ class _StatusStripState extends State<StatusStrip> with SingleTickerProviderStat
   Future<void> _load() async {
     Map<String, dynamic>? info;
     try {
-      info = await context.read<WalletProvider>().getNetworkInfo();
+      info = await onlyOnScreen(context.read<WalletProvider>().getNetworkInfo);
     } catch (_) {
       info = null;
     }
-    if (!mounted) return;
+    if (!mounted || (info == null && appInBackground.value)) return; // cut off, not offline
+    if (info != null) _loadedAt = DateTime.now();
     setState(() {
       _online = info != null;
       _info = info ?? _info;
