@@ -1650,24 +1650,17 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
               // Amount field
               TextField(
                 controller: _amountController,
-                keyboardType: TextInputType.number,
-                inputFormatters: [
-                  TextInputFormatter.withFunction((oldValue, newValue) {
-                    final text = newValue.text;
-                    if (text.isEmpty) return newValue;
-                    final valid = RegExp(r'^\d*\.?\d{0,8}$').hasMatch(text);
-                    return valid ? newValue : oldValue;
-                  }),
-                ],
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
                 decoration: InputDecoration(
                   labelText: 'Amount (S256)',
                   hintText: '0.00000000',
                   errorText: _amountError(provider),
+                  errorMaxLines: 3,
                   suffixIcon: TextButton(
                     onPressed: () {
                       _amountController.text = _advancedSend && provider.selectedUtxoCount > 0
                           ? provider.selectedUtxoTotal.toStringAsFixed(8)
-                          : provider.wallet!.balance.toString();
+                          : provider.wallet!.balance.toStringAsFixed(8);
                     },
                     child: const Text('MAX'),
                   ),
@@ -1702,7 +1695,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                         provider.clearMessage();
                         final recipient = _toController.text.trim();
                         final requestLabel = _activeRequest?.label;
-                        final enteredAmount = double.tryParse(_amountController.text.trim());
+                        final enteredAmount = PaymentRequest.parseCoins(_amountController.text);
                         final customMessage = _messageController.text.trim().isEmpty
                             ? null
                             : _messageController.text.trim();
@@ -1985,12 +1978,14 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
     return null;
   }
 
+  // Sums of coins carry rounding noise far below a satoshi.
+  static int _sats(double coins) => (coins * PaymentRequest.satsPerCoin).round();
+
   String? _amountError(WalletProvider provider) {
     final text = _amountController.text.trim();
     if (text.isEmpty) return null;
-    final enteredAmount = double.tryParse(text);
-    if (enteredAmount == null) return 'Invalid number';
-    if (enteredAmount <= 0) return 'Amount must be greater than zero';
+    final enteredAmount = PaymentRequest.parseCoins(text);
+    if (enteredAmount == null) return PaymentRequest.amountProblem(text);
 
     final feeSnapshot = _currentDisplayedFee(provider);
     if (_subtractFeeFromAmount && feeSnapshot.fee <= 0) {
@@ -2014,10 +2009,10 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
 
     if (_advancedSend &&
         provider.selectedUtxoCount > 0 &&
-        enteredAmount > provider.selectedUtxoTotal) {
+        _sats(enteredAmount) > _sats(provider.selectedUtxoTotal)) {
       return 'Exceeds selected inputs (${provider.selectedUtxoTotal.toStringAsFixed(8)} S256)';
     }
-    if (!_advancedSend && enteredAmount > (provider.wallet?.balance ?? 0)) {
+    if (!_advancedSend && _sats(enteredAmount) > _sats(provider.wallet?.balance ?? 0)) {
       if (provider.wallet?.balanceKnown != true) {
         return 'Balance unavailable. Refresh the wallet first.';
       }
@@ -2070,7 +2065,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
         .toList()
       ..sort((a, b) => b.compareTo(a));
 
-    final enteredAmount = double.tryParse(_amountController.text.trim());
+    final enteredAmount = PaymentRequest.parseCoins(_amountController.text);
     final hasAmount = enteredAmount != null && enteredAmount > 0;
 
     final messageByteLength = utf8.encode(_messageController.text.trim()).length;
@@ -2306,7 +2301,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                     onPressed: (index) {
                       setDialogState(() {
                         final nextSatVb = index == 0;
-                        final parsed = double.tryParse(controller.text.trim());
+                        final parsed = PaymentRequest.parseNumber(controller.text);
                         if (parsed != null && parsed > 0 && nextSatVb != satPerVb) {
                           final converted = nextSatVb
                               ? parsed / satVbToS256KvB
@@ -2391,7 +2386,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                 ),
                 ElevatedButton(
                   onPressed: () {
-                    final raw = double.tryParse(controller.text.trim());
+                    final raw = PaymentRequest.parseNumber(controller.text);
                     if (raw == null || raw <= 0) {
                       setDialogState(() {
                         error = 'Enter a valid fee rate greater than zero.';
@@ -3464,7 +3459,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
     final rateColor = sourceColor.withValues(alpha: 0.85);
     final rateText =
       '${provider.feeRate.toStringAsFixed(8)} S256/kvB (${_formatSatVb(provider.feeRate)} sat/vB)';
-    final enteredAmount = double.tryParse(_amountController.text.trim());
+    final enteredAmount = PaymentRequest.parseCoins(_amountController.text);
     final displayNetAfterFee = (hasExactCoinControlFee && enteredAmount != null && enteredAmount > 0)
       ? _effectiveSendAmount(
         provider: provider,
@@ -3578,7 +3573,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
     ({double fee, bool hasExactCoinControlFee, ({double fee, int? inputCount, bool amountAware}) simpleEstimate})
         feeSnapshot,
   ) {
-    final enteredAmount = double.tryParse(_amountController.text.trim()) ?? 0.0;
+    final enteredAmount = PaymentRequest.parseCoins(_amountController.text) ?? 0.0;
     if (enteredAmount <= 0) return const SizedBox.shrink();
 
     final hasSelectedInputs = feeSnapshot.hasExactCoinControlFee;
@@ -3728,7 +3723,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
     ({double fee, bool hasExactCoinControlFee, ({double fee, int? inputCount, bool amountAware}) simpleEstimate})
         feeSnapshot,
   ) {
-    final enteredAmount = double.tryParse(_amountController.text.trim()) ?? 0.0;
+    final enteredAmount = PaymentRequest.parseCoins(_amountController.text) ?? 0.0;
     final effectiveAmount = enteredAmount > 0
         ? _effectiveSendAmount(
             provider: provider,
@@ -3872,18 +3867,11 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                       TextField(
                         controller: _requestAmountController,
                         keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                        inputFormatters: [
-                          TextInputFormatter.withFunction((oldValue, newValue) {
-                            final text = newValue.text;
-                            if (text.isEmpty) return newValue;
-                            return RegExp(r'^\d*\.?\d{0,8}$').hasMatch(text) ? newValue : oldValue;
-                          }),
-                        ],
                         onChanged: (_) => setState(() {}),
                         decoration: InputDecoration(
                           labelText: 'Amount (S256)',
                           hintText: 'Optional',
-                          errorText: amountInvalid ? 'Enter an amount above 0' : null,
+                          errorText: amountInvalid ? PaymentRequest.amountProblem(amountText) : null,
                         ),
                       ),
                       const SizedBox(height: 12),

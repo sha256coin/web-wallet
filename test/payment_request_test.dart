@@ -12,11 +12,44 @@ void main() {
       expect(PaymentRequest.parseAmount('.25'), 25000000);
       expect(PaymentRequest.parseAmount('2.'), 200000000);
       expect(PaymentRequest.parseAmount('21000000'), 2100000000000000);
+      expect(PaymentRequest.parseAmount('1,25'), 125000000);
+      expect(PaymentRequest.parseAmount('0,1'), 10000000);
+      expect(PaymentRequest.parseAmount(',5'), 50000000);
+      expect(PaymentRequest.parseCoins('1,25'), 1.25);
     });
 
     test('reject what is not a plain positive decimal', () {
-      for (final bad in ['', '.', '0', '0.0', '-1', '1e3', '1,5', '0.000000001', ' ', 'abc', '99999999999']) {
+      for (final bad in ['', '.', '0', '0.0', '-1', '1e3', '0.000000001', ' ', 'abc', '99999999999',
+        '1,250.50', '1.250,50', '1,250,000', '1.2.3', '1..2', '1 250', "1'250.50", '1٫25', '1,25 S256', ',', 'NaN', 'Infinity']) {
         expect(PaymentRequest.parseAmount(bad), isNull, reason: bad);
+      }
+    });
+
+    test('fee rates follow the same rule, with any number of decimals', () {
+      expect(PaymentRequest.parseNumber('0,226'), 0.226);
+      expect(PaymentRequest.parseNumber('0.0000000001'), 1e-10);
+      expect(PaymentRequest.parseNumber('40'), 40);
+      for (final bad in ['', '.', ',', '1,250.50', '1.2.3', '-1', '1e3', 'NaN', 'Infinity']) {
+        expect(PaymentRequest.parseNumber(bad), isNull, reason: bad);
+      }
+    });
+
+    test('a refused amount says why', () {
+      expect(PaymentRequest.amountProblem('1,25'), isNull);
+      expect(PaymentRequest.amountProblem('1,250.50'), contains('one decimal sign'));
+      expect(PaymentRequest.amountProblem('0,0'), contains('greater than zero'));
+      expect(PaymentRequest.amountProblem('0,123456789'), contains('8 decimals'));
+      expect(PaymentRequest.amountProblem('99999999999'), contains('too large'));
+    });
+
+    test('in payment links', () {
+      int? sats(String amount) => PaymentRequest.fromText('sha256coin:$bech32?amount=$amount').amountSats;
+      expect(sats('1.25'), 125000000);
+      expect(sats('1,25'), 125000000);
+      expect(sats('1%2C25'), 125000000);
+      expect(PaymentRequest.fromFragment('pay=sha256coin%3A$bech32%3Famount%3D1%2C25')!.amountSats, 125000000);
+      for (final bad in ['1,250.50', '1.250,50', '1%2C250.50', '1,250,000']) {
+        expect(() => sats(bad), throwsFormatException, reason: bad);
       }
     });
 

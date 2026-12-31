@@ -62,10 +62,22 @@ class PaymentRequest {
     return fraction.isEmpty ? '$whole' : '$whole.$fraction';
   }
 
-  /// Parses a S256 amount such as "1.5" or ".25" into satoshis. Returns null
-  /// for anything else: signs, exponents, commas, more than 8 decimals, or 0.
+  /// A number as people type it. A comma counts as the decimal point. Null for
+  /// anything with a second separator ("1,250.50"), signs, spaces or exponents:
+  /// nothing is guessed, and nothing is dropped from what was typed.
+  static double? parseNumber(String text) {
+    final match = RegExp(r'^(\d{0,15})(?:[.,](\d*))?$').firstMatch(text.trim());
+    if (match == null) return null;
+    final whole = match.group(1)!;
+    final fraction = match.group(2) ?? '';
+    if (whole.isEmpty && fraction.isEmpty) return null;
+    return double.parse('${whole.isEmpty ? '0' : whole}.${fraction.isEmpty ? '0' : fraction}');
+  }
+
+  /// Parses a S256 amount such as "1.5", "1,5" or ".25" into satoshis. Returns
+  /// null for anything else: see [parseNumber], more than 8 decimals, or 0.
   static int? parseAmount(String text) {
-    final match = RegExp(r'^(\d*)(?:\.(\d{0,8}))?$').firstMatch(text.trim());
+    final match = RegExp(r'^(\d*)(?:[.,](\d{0,8}))?$').firstMatch(text.trim());
     if (match == null) return null;
     final whole = match.group(1)!;
     final fraction = match.group(2) ?? '';
@@ -73,6 +85,21 @@ class PaymentRequest {
     if (whole.length > 10) return null;
     final sats = int.parse(whole.isEmpty ? '0' : whole) * satsPerCoin + int.parse(fraction.padRight(8, '0'));
     return sats > 0 ? sats : null;
+  }
+
+  /// [parseAmount] in S256.
+  static double? parseCoins(String text) {
+    final sats = parseAmount(text);
+    return sats == null ? null : sats / satsPerCoin;
+  }
+
+  /// What to tell someone whose amount [parseAmount] does not take.
+  static String? amountProblem(String text) {
+    if (parseAmount(text) != null) return null;
+    final number = parseNumber(text);
+    if (number == null) return 'Enter a number with one decimal sign, like 1250.5';
+    if (number == 0) return 'Amount must be greater than zero';
+    return RegExp(r'[.,]\d{9,}').hasMatch(text) ? 'Not more than 8 decimals' : 'Amount is too large';
   }
 
   /// True when [text] looks like a payment URI or payment link rather than a
