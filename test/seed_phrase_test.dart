@@ -48,7 +48,7 @@ void main() {
   });
 
   test('only a wallet with a seed phrase is told that the seed is the backup', () {
-    expect(privateKeyBackupNote(hasSeedPhrase: true), contains('Seed Phrase is the primary backup'));
+    expect(privateKeyBackupNote(hasSeedPhrase: true), contains('covers only the first address'));
     expect(privateKeyBackupNote(hasSeedPhrase: false),
         allOf(contains('no seed phrase'), contains('only backup'), isNot(contains('derived'))));
   });

@@ -311,6 +311,30 @@ void main() {
       expect(own.historyAvailable, isFalse);
     });
 
+    test('restore while the explorer is down: the balance says it may be incomplete', () async {
+      for (var i = 0; i < 150; i++) {
+        chain.spend(chain.fund(change(i), 1), other);
+      }
+      chain.fund(change(150), 4);
+      chain.fund(main, 1);
+      chain.explorerDown = true;
+      final own = await start();
+      expect(own.balanceIncomplete, isFalse, reason: 'there is no balance yet');
+      expect(await balance(own), 1);
+      expect(own.balanceIncomplete, isTrue);
+      // the explorer answers a question about the history first
+      chain.explorerDown = false;
+      await online(() => own.history(offset: 0, limit: 10));
+      expect(own.balanceIncomplete, isTrue, reason: 'the balance is still the old one');
+      expect(await balance(own), 5);
+      expect(own.balanceIncomplete, isFalse);
+      // known from now on, also after a restart without the explorer
+      chain.explorerDown = true;
+      final again = await start();
+      expect(await balance(again), 5);
+      expect(again.balanceIncomplete, isFalse);
+    });
+
     test('normally one scan, with every address in it', () async {
       final own = await start();
       await coins(own);
@@ -494,6 +518,36 @@ void main() {
     });
   });
 
+  group('my addresses', () {
+    test('current one first, then old ones and change, with balances that add up', () async {
+      final own = await start();
+      expect([for (final e in await own.overview()) (e.own.address, e.sats)], [(main, null)]);
+      chain.fund(main, 5);
+      chain.fund(receive(2), 1);
+      await coins(own);
+      await sendOk(own, 5.5);
+      chain.fund(main, 0.25, confirmed: false); // an old address still works
+      final total = await coins(own);
+      final list = await own.overview();
+      expect([for (final e in list) e.own.address], [receive(1), receive(2), receive(0), change(0)]);
+      expect(list[2].sats, 25000000);
+      expect(list[3].sats, chain.satsOn(change(0)));
+      expect(list.fold(0, (s, e) => s + e.sats!),
+          total.fold(0, (int s, c) => s + ((c['amount'] as num) * 1e8).round()));
+    });
+
+    test('build switch off: the first address stays the current one', () async {
+      chain.fund(main, 1);
+      chain.fund(receive(1), 2);
+      chain.fund(change(0), 3);
+      final own = await start(useNew: false);
+      await coins(own);
+      expect(own.usesNewAddresses, isFalse);
+      expect([for (final e in await own.overview()) (e.own.address, e.sats)],
+          [(main, 100000000), (receive(1), 200000000), (change(0), 300000000)]);
+    });
+  });
+
   group('history', () {
     test('one list over all addresses: change, and coins moved within the wallet', () async {
       chain.fund(main, 5);
@@ -513,6 +567,77 @@ void main() {
       expect(page.entries[1].backSats, closeTo(400000000, 300));
       expect(page.entries[2].netSats, 500000000);
       expect(page.entries.fold(0, (s, e) => s + e.netSats) / 1e8, closeTo(await balance(own), 1e-8));
+    });
+
+    test('more addresses than one request takes: the newest payments, with right amounts', () async {
+      // 2,100 payments, each with its own change address. The addresses go to
+      // the explorer in two parts, and some payments touch both.
+      const n = 2100;
+      final script = chain.scriptOf(other);
+      chain.height = 9000;
+      var last = chain.fund(receive(0), 5000, at: 1);
+      var out = 0;
+      final expected = <String, int>{}; // txid -> what the wallet gained
+      ChainTx pay(int height, List<Coin> outputs, int gained) {
+        final t = ChainTx('${height.toString().padLeft(8, '0')}${'a' * 56}', ['${last.txid}:$out'],
+            outputs, height: height);
+        chain.txs[t.txid] = last = t;
+        out = outputs.length - 1;
+        expected[t.txid] = gained;
+        return t;
+      }
+
+      int left() => last.outputs[out].sats;
+      for (var i = 0; i < n; i++) {
+        pay(10 + i, [Coin(script, 100000000), Coin(keys.at(Chain.change, i).script, left() - 100000200)],
+            -100000200);
+      }
+      // everything back to an address of the first part: only the fee is gone
+      final moved = pay(3000, [Coin(keys.at(Chain.receive, 7).script, left() - 300)], -300);
+      final arrived = chain.fund(receive(3), 2, at: 3001); // an old address still in use
+      expected[arrived.txid] = 200000000;
+
+      final own = await start();
+      final total = (5000 - n + 2) * 100000000 - n * 200 - 300;
+      expect((await balance(own) * 1e8).round(), total);
+      // used and spent from: complete
+      expect(own.changeTarget().address, change(n));
+      expect(own.receiveAddress, receive(1));
+      expect(chain.explorerRequests.every((r) => (r['addresses'] as List).length <= 2000), isTrue);
+
+      chain.blocksBetweenHistory = 1; // between the two parts: asked again
+      final page = await online(() => own.history(offset: 0, limit: 5000));
+      expect(page.older, isTrue);
+      expect(page.total, page.entries.length);
+      expect(page.total, greaterThanOrEqualTo(100));
+      expect(page.entries[0].txid, arrived.txid);
+      expect(page.entries[1].txid, moved.txid);
+      expect(page.entries[1].moved, isTrue);
+      expect(page.entries.where((e) => e.moved), hasLength(1));
+      for (final e in page.entries) {
+        expect(e.netSats, expected[e.txid], reason: e.txid);
+      }
+      // the newest ones, none left out in between
+      expect(page.entries.skip(2).map((e) => e.txid),
+          [for (var i = n - 1; i >= n - page.total + 2; i--) '${(10 + i).toString().padLeft(8, '0')}${'a' * 56}']);
+      // page by page the same list
+      final paged = [
+        for (var at = 0; at < page.total; at += 40)
+          ...(await online(() => own.history(offset: at, limit: 40))).entries.map((e) => e.txid),
+      ];
+      expect(paged, page.entries.map((e) => e.txid));
+
+      // and it can pay: change goes to an address that was never used
+      chain.known[keys.at(Chain.change, n).script] = change(n);
+      expect(paidTo(await sendOk(own, 1000)), [other, change(n)]);
+      expect(own.receiveAddress, receive(1));
+    }, timeout: const Timeout(Duration(minutes: 3)));
+
+    test('up to 2,000 addresses nothing is left out', () async {
+      chain.fund(main, 1);
+      final own = await start();
+      await coins(own);
+      expect((await online(() => own.history(offset: 0, limit: 10))).older, isFalse);
     });
 
     test('unavailable is an error, not an empty list', () async {

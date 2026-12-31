@@ -4,6 +4,8 @@ import 'package:material_ui/material_ui.dart';
 import '../config.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import '../services/help_texts.dart';
+import '../widgets/address_help.dart';
 import '../widgets/old_key_dialog.dart';
 import '../widgets/qr_code_view.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -523,6 +525,13 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
             ],
           ),
         ),
+        if (provider.balanceIncomplete && wallet.balanceKnown) ...[
+          const SizedBox(height: 8),
+          const Text(
+            incompleteBalanceNote,
+            style: TextStyle(color: S256Colors.accent, fontSize: 12),
+          ),
+        ],
         if (wallet.immatureBalance > 0) ...[
           const SizedBox(height: 8),
           Text(
@@ -820,7 +829,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                 const SizedBox(height: 4),
                 Text(
                   provider.historyUnavailable
-                      ? 'The explorer cannot be reached right now. Your balance does not depend on it.'
+                      ? historyUnavailableNote(balanceIncomplete: provider.balanceIncomplete)
                       : 'Your transaction history will appear here.',
                   textAlign: TextAlign.center,
                   style: const TextStyle(color: S256Colors.lineStrong, fontSize: 13),
@@ -852,6 +861,17 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                     shape: RoundedRectangleBorder(borderRadius: S256Theme.borderRadius),
                   ),
                   child: const Text('Load More Transactions'),
+                ),
+              ),
+            ),
+          if (provider.olderNotShown)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 12),
+              child: Center(
+                child: Text(
+                  olderPaymentsNote,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: S256Colors.textLight, fontSize: 13),
                 ),
               ),
             ),
@@ -3835,6 +3855,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
                 icon: const Icon(Icons.copy_rounded),
                 label: const Text('Copy Address'),
               ),
+              const AddressNote(),
               const SizedBox(height: 24),
               Card(
                 child: Padding(
@@ -3998,6 +4019,24 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
           trailing: const Icon(Icons.security_rounded),
         ),
         const Divider(),
+        if (provider.ownAddresses != null) ...[
+          ListTile(
+            onTap: () => openMyAddresses(context),
+            leading: const Icon(Icons.list_alt_rounded, color: S256Colors.primary),
+            title: const Text('My Addresses'),
+            subtitle: const Text('Old and new addresses with their balances'),
+            trailing: const Icon(Icons.chevron_right_rounded),
+          ),
+          const Divider(),
+        ],
+        ListTile(
+          onTap: () => openHelp(context),
+          leading: const Icon(Icons.help_outline_rounded, color: S256Colors.primary),
+          title: const Text('Help'),
+          subtitle: const Text('Addresses, backup and payments'),
+          trailing: const Icon(Icons.chevron_right_rounded),
+        ),
+        const Divider(),
         ListTile(
           onTap: () => launchUrl(Uri.parse('https://sha256coin.eu/')),
           leading: const Icon(Icons.language_rounded, color: S256Colors.primary),
@@ -4039,6 +4078,7 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Wallet Backup'),
+        scrollable: true,
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -4093,11 +4133,15 @@ class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProv
               decoration: BoxDecoration(color: S256Colors.darkBg, borderRadius: S256Theme.borderRadius),
               child: SelectableText(wallet.privateKey, style: const TextStyle(fontFamily: S256Theme.mono)),
             ),
-            const SizedBox(height: 12),
-            Text(
-              privateKeyBackupNote(hasSeedPhrase: wallet.type == WalletType.seed),
-              style: const TextStyle(color: S256Colors.textLight, fontSize: 12, fontStyle: FontStyle.italic),
-            ),
+            if (wallet.type == WalletType.seed)
+              const WifWarning()
+            else ...[
+              const SizedBox(height: 12),
+              Text(
+                privateKeyBackupNote(hasSeedPhrase: false),
+                style: const TextStyle(color: S256Colors.textLight, fontSize: 12, fontStyle: FontStyle.italic),
+              ),
+            ],
           ],
         ),
         actions: [

@@ -168,6 +168,9 @@ class WalletAddresses {
 
   /// As many addresses as the explorer takes in one request.
   static const int historyLimit = 2000;
+
+  /// As many transactions as it answers with.
+  static const int _pageLimit = 100;
   static const int _maxIndex = 20000;
 
   final HdKeys _keys;
@@ -180,6 +183,10 @@ class WalletAddresses {
   final Set<int> _spent = {}; // receive addresses that ever paid
   int _shown = 0;
   bool _historyRead = false;
+  Map<String, int>? _coins; // address -> satoshis
+
+  /// The last search for coins ran without knowing how far the wallet went.
+  bool balanceIncomplete = false;
 
   /// Whether the last look at the history worked.
   bool historyAvailable = false;
@@ -219,6 +226,9 @@ class WalletAddresses {
     return own.address;
   }
 
+  /// Off: the wallet stays on its first address (build switch).
+  bool get usesNewAddresses => _useNew;
+
   String wifOf(OwnAddress own) => _keys.wifOf(own);
 
   OwnAddress? ofScript(String script) => _keys.ofScript(script);
@@ -242,6 +252,41 @@ class WalletAddresses {
       list.addAll([for (var i = 0; i < count; i++) _keys.at(chain, i)]);
     }
     return list;
+  }
+
+  /// A search over [searched] is done.
+  void noteSearch() => balanceIncomplete = !_historyRead;
+
+  /// The coins found last, each with the 'address' it is on.
+  void noteCoins(Iterable<Map<String, dynamic>> coins) {
+    final sums = <String, int>{};
+    for (final c in coins) {
+      if (c['address'] case final String a) {
+        sums[a] = (sums[a] ?? 0) + ((c['amount'] as num) * 1e8).round();
+      }
+    }
+    _coins = sums;
+  }
+
+  /// The addresses of the wallet so far, for the user: the one to give out
+  /// first, then the older ones, then those for change. [sats] is null while
+  /// the balance is not known.
+  Future<List<({OwnAddress own, int? sats})>> overview() async {
+    final receive = max(_lastUsed[Chain.receive]!, _useNew ? _shown : 0);
+    final change = _lastUsed[Chain.change]!;
+    await _keys.prepare(Chain.receive, receive + 1);
+    await _keys.prepare(Chain.change, change + 1);
+    final shown = _keys.at(Chain.receive, _useNew ? _shown : 0);
+    final coins = _coins;
+    return [
+      for (final own in [
+        shown,
+        for (var i = receive; i >= 0; i--)
+          if (i != shown.index) _keys.at(Chain.receive, i),
+        for (var i = change; i >= 0; i--) _keys.at(Chain.change, i),
+      ])
+        (own: own, sats: coins == null ? null : coins[own.address] ?? 0),
+    ];
   }
 
   /// Coins arrived here once.
@@ -315,31 +360,85 @@ class WalletAddresses {
     }
   }
 
-  /// A page of the history of all addresses together, newest first.
-  Future<({List<HistoryEntry> entries, int total})> history({required int offset, required int limit}) async {
+  /// A page of the history of all addresses together, newest first. [older]:
+  /// there are more payments than the explorer can put into one list.
+  Future<({List<HistoryEntry> entries, int total, bool older})> history(
+      {required int offset, required int limit}) async {
     if (!_historyRead) await refreshHistory();
     if (!_historyRead) throw const HistoryUnavailable();
     try {
       final list = await _first(gap);
-      if (list.length > historyLimit) throw const HistoryUnavailable();
+      if (list.length > historyLimit) return await _newest(list, offset, limit);
       final reply = await _ask(list, offset, limit);
       return (
         total: reply['total'] as int,
         entries: [
-          for (final t in (reply['transactions'] as List).cast<Map<String, dynamic>>())
-            HistoryEntry(
-              t['txid'] as String,
-              t['timestamp'] as int,
-              t['confirmations'] as int,
-              (t['received'] as int) - (t['sent'] as int),
-              t['internal'] as bool,
-              t['sent'] != 0 && t['internal'] != true ? t['received'] as int : 0,
-            ),
+          for (final t in _transactions(reply))
+            _entry(t, t['received'] as int, t['sent'] as int, moved: t['internal'] as bool),
         ],
+        older: false,
       );
     } catch (_) {
       throw const HistoryUnavailable();
     }
+  }
+
+  static List<Map<String, dynamic>> _transactions(Map<String, dynamic> reply) =>
+      (reply['transactions'] as List).cast<Map<String, dynamic>>();
+
+  static HistoryEntry _entry(Map<String, dynamic> t, int received, int sent, {required bool moved}) =>
+      HistoryEntry(t['txid'] as String, t['timestamp'] as int, t['confirmations'] as int,
+          received - sent, moved, sent != 0 && !moved ? received : 0);
+
+  /// The history of more addresses than fit into one request. Each request
+  /// tells what one part of the addresses received and paid; a payment can
+  /// touch several parts, so their amounts are added up. Only payments that
+  /// every part has reported are listed: one with a part missing would show a
+  /// wrong amount.
+  Future<({List<HistoryEntry> entries, int total, bool older})> _newest(
+      List<OwnAddress> list, int offset, int limit) async {
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final replies = [
+        for (var i = 0; i < list.length; i += historyLimit)
+          await _ask(list.sublist(i, min(i + historyLimit, list.length)), 0, _pageLimit),
+      ];
+      // A block in between: the parts do not fit together.
+      if ({for (final r in replies) r['height']}.length != 1) continue;
+      var complete = -1; // above this height every part told everything
+      final parts = <String, List<Map<String, dynamic>>>{};
+      for (final reply in replies) {
+        final page = _transactions(reply);
+        if (page.length < (reply['total'] as int)) {
+          complete = max(complete, page.last['height'] as int);
+        }
+        for (final t in page) {
+          (parts[t['txid'] as String] ??= []).add(t);
+        }
+      }
+      final all = [
+        for (final p in parts.values)
+          if ((p.first['height'] as int) > complete) p,
+      ]..sort((a, b) {
+          final byHeight = (b.first['height'] as int).compareTo(a.first['height'] as int);
+          return byHeight != 0
+              ? byHeight
+              : (a.first['txid'] as String).compareTo(b.first['txid'] as String);
+        });
+      return (
+        total: all.length,
+        entries: [for (final p in all.skip(offset).take(limit)) _added(p)],
+        older: complete >= 0,
+      );
+    }
+    throw const HistoryUnavailable();
+  }
+
+  static HistoryEntry _added(List<Map<String, dynamic>> parts) {
+    int sum(String key) => parts.fold(0, (s, t) => s + (t[key] as int));
+    final received = sum('received'), sent = sum('sent');
+    // What did not come back is exactly the fee: nothing went to others.
+    final fee = parts.first['fee'];
+    return _entry(parts.first, received, sent, moved: sent > 0 && sent - received == fee);
   }
 
   /// Sends plain addresses, never anything they could be derived from.

@@ -35,7 +35,7 @@ String? seedPhraseProblem(String input) {
 
 /// What the private key is worth as a backup.
 String privateKeyBackupNote({required bool hasSeedPhrase}) => hasSeedPhrase
-    ? 'This WIF key is derived from your seed and controls ONLY the current address. '
-        'The Seed Phrase is the primary backup.'
+    ? 'This private key (WIF) is not enough as a backup. It covers only the first address '
+        'of your wallet, and your coins can be on others. Keep your seed phrase.'
     : 'This wallet has no seed phrase. The private key is its only backup: '
         'if you lose it, nobody can recover your coins.';

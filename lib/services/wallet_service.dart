@@ -310,7 +310,10 @@ class WalletService {
       }
       // A block between two scans could move a coin from one to the other, and
       // it would count twice or not at all.
-      if (tips.length == 1) return coins;
+      if (tips.length == 1) {
+        own.noteSearch();
+        return coins;
+      }
     }
     throw const RpcReplyException('new blocks during every scan');
   }
@@ -418,6 +421,7 @@ class WalletService {
       }
     }
     finalUtxos.addAll(incomingFromMempool);
+    own?.noteCoins(finalUtxos);
 
     // 5. Final Force-Yellow logic
     if (hasMempoolActivity && !finalUtxos.any((u) => u['confirmations'] == 0)) {

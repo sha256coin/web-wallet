@@ -105,6 +105,21 @@ void main() {
     expect(p.isOwnAddress(change(0)), isTrue);
   });
 
+  test('restored while the explorer is down: marked until it answers', () async {
+    chain.fund(main.address, 1);
+    chain.explorerDown = true;
+    final p = await openTab();
+    expect(p.wallet!.balance, 1);
+    expect(p.balanceIncomplete, isTrue);
+    expect(p.historyUnavailable || p.isLoadingTxs, isTrue);
+    chain.explorerDown = false;
+    await online(p.refreshBalance);
+    expect(p.balanceIncomplete, isFalse);
+    expect([for (final e in await p.ownAddresses!.overview()) (e.own.address, e.sats)],
+        [(main.address, 100000000)]);
+    expect(p.olderNotShown, isFalse);
+  });
+
   test('coin control: the note about coins that stay behind', () async {
     chain.fund(main.address, 1);
     chain.fund(main.address, 2);

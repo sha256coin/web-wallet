@@ -42,6 +42,9 @@ class FakeChain {
   /// Blocks that arrive between two scans.
   int blocksBetweenScans = 0;
 
+  /// Blocks that arrive between two questions to the explorer.
+  int blocksBetweenHistory = 0;
+
   final List<List<String>> scans = []; // addresses of every scan
   final List<Map<String, dynamic>> explorerRequests = [];
   final List<ChainTx> sent = [];
@@ -220,7 +223,8 @@ class FakeChain {
     if (addresses.length > 2000) return http.Response('{"error":"too many"}', 400);
     final scripts = {for (final a in addresses) scriptOf(a): a};
     final confirmed = txs.values.where((t) => t.height != null).toList()
-      ..sort((a, b) => b.height!.compareTo(a.height!));
+      ..sort((a, b) =>
+          b.height != a.height ? b.height!.compareTo(a.height!) : a.txid.compareTo(b.txid));
     final used = <String>{}, spent = <String>{};
     final list = <Map<String, dynamic>>[];
     for (final t in confirmed) {
@@ -238,15 +242,22 @@ class FakeChain {
         'coinbase': t.coinbase,
         'received': own(t.outputs),
         'sent': own(ins),
-        'fee': null,
+        'fee': ins.isEmpty
+            ? null
+            : ins.fold(0, (s, c) => s + c.sats) - t.outputs.fold(0, (s, c) => s + c.sats),
         'internal': ins.isNotEmpty &&
             [...ins, ...t.outputs].every((c) => scripts.containsKey(c.script)),
       });
     }
+    final tip = height;
+    if (blocksBetweenHistory > 0) {
+      blocksBetweenHistory--;
+      height++;
+    }
     return http.Response(
         jsonEncode({
           'total': list.length,
-          'height': height,
+          'height': tip,
           'used': used.toList(),
           'spent': spent.toList(),
           'transactions': list.skip(body['offset'] as int).take(body['limit'] as int).toList(),

@@ -74,6 +74,12 @@ class WalletProvider with ChangeNotifier {
   /// first address, [WalletModel.address].
   String? get receiveAddress => _own?.receiveAddress ?? _wallet?.address;
 
+  /// All addresses of the open wallet. Null for a wallet with one address.
+  WalletAddresses? get ownAddresses => _own;
+
+  /// The explorer has never answered, and the balance was looked up without it.
+  bool get balanceIncomplete => _own?.balanceIncomplete ?? false;
+
   /// Whether [address] belongs to this wallet.
   bool isOwnAddress(String address) =>
       address == _wallet?.address || _own?.ofAddress(address) != null;
@@ -114,6 +120,7 @@ class WalletProvider with ChangeNotifier {
   bool _isLoadingTxs = false;
   int _txCount = 0;
   bool _historyUnavailable = false;
+  bool _olderNotShown = false;
   // A remembered wallet waits behind its password (start screen).
   bool _hasLockedWallet = false;
   // A wallet remembered by 3.1.x was opened with the old built-in key and
@@ -158,6 +165,9 @@ class WalletProvider with ChangeNotifier {
 
   /// The explorer could not be asked. The balance does not depend on it.
   bool get historyUnavailable => _historyUnavailable;
+
+  /// The list ends before the first payment of the wallet.
+  bool get olderNotShown => _olderNotShown && !hasMoreTransactions;
   // Coin control state
   List<Map<String, dynamic>> _availableUtxos = [];
   Set<String> _selectedUtxoKeys = {}; // "txid:vout"
@@ -315,6 +325,7 @@ class WalletProvider with ChangeNotifier {
       final page = await _historyPage(_transactions.length);
       final known = {for (final t in _transactions) t.txid};
       _txCount = page.total;
+      _olderNotShown = page.older;
       _transactions.addAll(page.list.where((t) => !known.contains(t.txid)));
       _historyUnavailable = false;
     } catch (_) {
@@ -326,12 +337,13 @@ class WalletProvider with ChangeNotifier {
   }
 
   /// Ten transactions, newest first, over all addresses of the wallet.
-  Future<({List<TransactionModel> list, int total})> _historyPage(int offset) async {
+  Future<({List<TransactionModel> list, int total, bool older})> _historyPage(int offset) async {
     final own = await _addresses();
     if (own != null) {
       final page = await own.history(offset: offset, limit: 10);
       return (
         total: page.total,
+        older: page.older,
         list: [
           for (final e in page.entries)
             TransactionModel(
@@ -355,6 +367,7 @@ class WalletProvider with ChangeNotifier {
         await _walletService.getTransactions(_wallet!.address, offset: offset, limit: 10);
     return (
       total: data['txCount'] as int,
+      older: false,
       list: [
         for (final m in data['transactions'] as List<Map<String, dynamic>>)
           TransactionModel(
@@ -797,6 +810,7 @@ class WalletProvider with ChangeNotifier {
         final page = await _historyPage(0);
         if (_wallet?.address != address) return;
         _txCount = page.total;
+        _olderNotShown = page.older;
         _transactions = page.list;
         _historyUnavailable = false;
       } catch (_) {
