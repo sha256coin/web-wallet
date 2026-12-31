@@ -4,6 +4,36 @@ All notable changes to this project are documented in this file.
 
 The format is inspired by Keep a Changelog and this project follows semantic versioning for release tags.
 
+## [3.3.0] - 2026-12-31
+
+### Fixed
+
+- **Amounts with a comma.** Typing "1,25" in the amount field dropped the comma and gave 125; "0,1" gave 1. A comma now counts as the decimal sign, so "1,25" is 1.25. The field shows exactly what you type, and anything that is not one clear number ("1,250.50", "1 250", more than 8 decimals) is refused with a message instead of being changed. The same rule holds for the payment request, the manual fee and payment links.
+- A balance request that fails keeps the last known balance. With none yet, the balance is "unavailable", never 0.
+- About 1 in 18,000 signatures could not be made and the payment failed. No coins were at risk.
+- Mining rewards are spendable from 201 confirmations, as in the network's rules, and are shown separately before that.
+- The balance chart counts the coins of a payment that is still waiting for its confirmation. It drew the past too low until then.
+- MAX and the amount check no longer trip over rounding far below one satoshi.
+
+### Added
+
+- **Payments with an unknown status.** When the connection drops while a payment is sent, the wallet says that the status is unknown, looks the payment up, and can send the same payment again. New payments wait until it is settled, so nothing is paid twice. A payment that stays unconfirmed can be cancelled by sending the coins back to yourself with a higher fee; the wallet watches both until one has 6 confirmations.
+- Balance, history, pending payments and price refresh when you come back to the tab. The old values stay on the screen meanwhile. A hidden tab asks for nothing.
+- With the wallet open in several tabs, only one can send at a time, and each knows the payments of the others.
+- Coins on further addresses of the same seed phrase are found and can be spent, and "My addresses" and a help page explain them. This version still receives only on the first address.
+- Before switching from a private key to a seed phrase, the wallet shows the old private key and goes on only after you confirm that it is saved.
+
+### Changed
+
+- "Remember Wallet On This Device": a stored copy that is damaged, or was saved by a newer version, stays in the browser until you delete or replace it. A copy of another wallet is replaced only after a clear yes, and logging out deletes only the copy of the open wallet. Saving is checked by reading the copy back. Five wrong passwords and 7 days without opening it still delete it, with a warning before the last tries. The storage format is unchanged.
+- Capitals, extra spaces and line breaks in a seed phrase no longer matter.
+- Wallets without a seed phrase are told that the private key is their only backup.
+- Errors from the server are shown in plain words.
+
+### Under the hood
+
+- Built with Flutter 3.50.4 and current dependencies. The build stops unless the switch for new addresses is set to true or false.
+
 ## [3.2.0] - 2026-12-12
 
 ### Security

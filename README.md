@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.MD"><img src="https://img.shields.io/badge/release-v3.2.0-1f6feb" alt="Release 3.2.0"></a>
+  <a href="CHANGELOG.MD"><img src="https://img.shields.io/badge/release-v3.3.0-1f6feb" alt="Release 3.3.0"></a>
   <a href="https://github.com/sha256coin/web-wallet/actions/workflows/deploy.yml"><img src="https://github.com/sha256coin/web-wallet/actions/workflows/deploy.yml/badge.svg" alt="Deploy"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License"></a>
   <a href="https://flutter.dev"><img src="https://img.shields.io/badge/Flutter-3.50-02569B?logo=flutter&logoColor=white" alt="Flutter 3.50"></a>
@@ -25,9 +25,12 @@
   <a href="https://play.google.com/store/apps/details?id=eu.sha256coin.s256_wallet"><img src="https://img.shields.io/badge/Android-wallet-3DDC84?logo=android&logoColor=white" alt="Android wallet"></a>
 </p>
 
-## Release Highlights (v3.2.0)
+## Release Highlights (v3.3.0)
 
-- **Remembered wallet with a password:** "Remember Wallet On This Device" now locks the wallet with a password you choose (PBKDF2-SHA256 with 600,000 rounds and AES-GCM, in the browser's Web Crypto). After a reload you type the password instead of the seed phrase. Five wrong passwords, logging out, or 7 days without opening it delete the remembered copy. A wallet remembered by an earlier version asks once for a password or to turn "Remember" off.
+- **Amounts:** a comma is read as the decimal sign, so "1,25" is 1.25. An amount with two separators, such as "1,250.50", is refused with a clear message.
+- **Payments with a lost reply:** when the connection drops while sending, the wallet looks the payment up, can send the same payment again or cancel it, and never pays twice.
+- **Balance:** a failed request keeps the last known balance instead of showing 0.
+- **Remembered wallet:** a stored copy that cannot be read is never deleted or replaced without asking.
 
 Earlier releases are described in [CHANGELOG.MD](CHANGELOG.MD).
 
